@@ -21,7 +21,7 @@ uv run quant select -s ma_volume --boards all    # 不限板块（main,gem,star,
 uv run quant hits update -s all                  # 回填/增量写入 hit_<策略> 历史命中表
 uv run quant limit update                        # 回填/增量写入主板涨停、跌停股表
 uv run quant recommend                           # 显示当日最终推荐（七个指数闸门 + 分层，只读不推送）
-uv run quant notify                              # 飞书推送默认三张卡：今日最终推荐（列七指数） + 趋势跌停/涨停洗盘 + 多策略共振
+uv run quant notify                              # 飞书推送默认四张卡：今日最终推荐（列七指数） + 趋势跌停/涨停洗盘 + 涨停洗盘明细 + 多策略共振
 uv run quant notify -s all --dry-run             # 只打印不发送，预览全策略卡模式（含共振、复合）
 ```
 
@@ -33,7 +33,7 @@ uv run quant hits update     # 2. 各策略命中表增量写入（可 -s 指定
 uv run quant limit update    # 3. 主板涨停、跌停股表增量写入
 uv run quant data status     # 4. 校验各 hit_<策略>、limit_*_daily 水位线已追平最新交易日
 uv run quant recommend       # 5. 输出当日最终推荐（可选，列七个指数状态）
-uv run quant notify          # 6. 飞书推送默认三张卡（可选）
+uv run quant notify          # 6. 飞书推送默认四张卡（可选）
 ```
 
 - 更新与推送彼此独立：`notify -s ...` 只读命中表；默认模式的“今日最终推荐”还会读取本地 `index_daily` 缓存（不会自动刷新），请确保缓存已到目标日期。推送已入库的历史日期用 `-d`，无需先跑数据更新；推送前可用 `--dry-run` 预览
@@ -70,9 +70,10 @@ uv run quant notify          # 6. 飞书推送默认三张卡（可选）
 ## 飞书通知
 
 - 在 `.env` 配置自定义机器人 webhook：`feishu_webhook_url`（必填）；机器人开启"签名校验"时再加 `feishu_webhook_secret`（可选，自动加签）
-- `uv run quant notify`（默认）：发三张卡，解决"推荐太多不知道选哪个"的问题：
+- `uv run quant notify`（默认）：发四张卡，解决"推荐太多不知道选哪个"的问题：
   - **今日最终推荐**：列出 **沪深300、上证、深证、创业板、中证500、中证1000、科创50** 七个指数与 20 日均线的关系（↑/↓），然后按规则分层为「重点」「备选」，最多 10 只；纪律为 T+1 开盘买入、T+2 收盘卖出（最多 T+3），不随盘中小赚就跑。即使真实闸门未全开，也会把股票列出来作为观察清单，方便你综合判断。
   - **趋势跌停+涨停洗盘**：当日命中 `uptrend_limit_down` 和/或 `limit_up_shakeout` 的股票合并展示；同一股票命中两个策略时只列一行并附上两个策略标签，按命中策略数降序、成交额降序，绿色卡片头。
+  - **涨停洗盘明细**：单独列出当日 `limit_up_shakeout` 的全部命中股票（读取 `hit_limit_up_shakeout` 的策略信号，不含 `tmp_scripts` 回测的二次筛选），每行附信号日收盘价、行业、量比（信号日成交量/前一日成交量）和换手率，按量比从小到大排序；量比缺失的股票排在最后，蓝绿色卡片头。
   - **多策略共振**：当日被 ≥2 个策略命中的股票（始终按全部已注册策略统计），按策略数降序、成交额降序，每行附命中策略，橙色卡片头。
 - `uv run quant notify -s <策略名>` 切回单策略卡片模式：该策略卡 + 多策略共振卡；`-s all` 切回全策略模式：全部策略卡 + 多策略共振卡 + 5日复合共振卡。`--no-co` 会跳过共振类卡片；`-d` 指定交易日（默认最新）、`--dry-run` 只打印不发送
 - 附带的「5日复合共振（当日含 rise_shrink_pullback）」卡片：仅在 `-s all` 模式下跟随共振类卡片；当日命中 `rise_shrink_pullback`、且近 5 个交易日（含当日）命中过其他策略的股票，按其他策略数降序、成交额降序，行内列出策略名与命中日期（如 `rps_breakout(09-15、09-16)`），紫色卡片头

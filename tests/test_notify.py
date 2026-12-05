@@ -69,6 +69,18 @@ def _pair_hits_frame():
     })
 
 
+def _shakeout_rows():
+    return pd.DataFrame({
+        "rank": [1, 2, 3, 4],
+        "ts_code": ["600001.SH", "600002.SH", "600003.SH", "600004.SH"],
+        "name": ["高量比", "低量比", "中量比", "缺失"],
+        "industry": ["行业A", "行业B", "行业C", "行业D"],
+        "raw_close": [10.5, 20.25, 30.0, 40.0],
+        "volume_ratio": [3.2, 1.1, 2.0, None],
+        "turnover_rate": [5.2, 3.45, 8.0, None],
+    })
+
+
 def _rise_rows():
     return pd.DataFrame({
         "ts_code": ["603936.SH", "603285.SH", "600000.SH"],
@@ -245,6 +257,87 @@ def test_build_pair_message_checks_watermarks_and_queries_both(monkeypatch):
     assert len(seen) == 2
     assert any("hit_uptrend_limit_down" in sql for sql in seen)
     assert any("hit_limit_up_shakeout" in sql for sql in seen)
+
+
+def test_format_limit_up_shakeout_message_sorts_by_volume_ratio():
+    message = notify.format_limit_up_shakeout_message(
+        "20260918", _shakeout_rows())
+
+    assert message.title == (
+        "【涨停洗盘明细】2026-09-18 命中 4 只（按量比升序）")
+    assert message.lines == (
+        "1. **低量比** 收盘 20.25 [行业B] 量比 1.10 换手率 3.45%",
+        "2. **中量比** 收盘 30.00 [行业C] 量比 2.00 换手率 8.00%",
+        "3. **高量比** 收盘 10.50 [行业A] 量比 3.20 换手率 5.20%",
+        "4. **缺失** 收盘 40.00 [行业D] 量比 - 换手率 -",
+    )
+    assert message.has_hits is True
+    assert message.template == "turquoise"
+
+
+def test_format_limit_up_shakeout_message_ties_break_by_rank():
+    rows = pd.DataFrame({
+        "rank": [2, 1],
+        "ts_code": ["600002.SH", "600001.SH"],
+        "name": ["股B", "股A"],
+        "industry": ["行业B", "行业A"],
+        "raw_close": [20.0, 10.0],
+        "volume_ratio": [1.5, 1.5],
+        "turnover_rate": [4.0, 2.0],
+    })
+
+    message = notify.format_limit_up_shakeout_message("20260918", rows)
+
+    assert message.lines == (
+        "1. **股A** 收盘 10.00 [行业A] 量比 1.50 换手率 2.00%",
+        "2. **股B** 收盘 20.00 [行业B] 量比 1.50 换手率 4.00%",
+    )
+
+
+def test_format_limit_up_shakeout_message_without_hits():
+    message = notify.format_limit_up_shakeout_message(
+        "20260918", _shakeout_rows().iloc[0:0])
+
+    assert message.title == "【涨停洗盘明细】2026-09-18"
+    assert message.lines == ("今日无命中",)
+    assert message.has_hits is False
+
+
+def test_build_limit_up_shakeout_message_checks_watermark_and_queries(
+        monkeypatch):
+    monkeypatch.setattr(notify.loader, "resolve_trade_date",
+                        lambda date=None: "20260918")
+    monkeypatch.setattr(notify.ingest, "get_watermark",
+                        lambda table: "20260918")
+    seen = []
+
+    def fake_read(sql, params=None):
+        seen.append((sql, params))
+        return _shakeout_rows()
+
+    monkeypatch.setattr(notify.db, "read_df", fake_read)
+
+    message = notify.build_limit_up_shakeout_message("20260918")
+
+    assert message.title == (
+        "【涨停洗盘明细】2026-09-18 命中 4 只（按量比升序）")
+    assert len(seen) == 1
+    sql, params = seen[0]
+    assert "hit_limit_up_shakeout" in sql
+    assert "volume_ratio" in sql
+    assert "turnover_rate" in sql
+    assert "ORDER BY" in sql
+    assert params == ("20260918",)
+
+
+def test_build_limit_up_shakeout_message_rejects_stale_watermark(monkeypatch):
+    monkeypatch.setattr(notify.loader, "resolve_trade_date",
+                        lambda date=None: "20260918")
+    monkeypatch.setattr(notify.ingest, "get_watermark",
+                        lambda table: "20260917")
+
+    with pytest.raises(ValueError, match="hits update"):
+        notify.build_limit_up_shakeout_message("20260918")
 
 
 def test_feishu_payload_builds_card():
@@ -786,27 +879,34 @@ def test_build_recommend_message_without_picks(monkeypatch):
 
 
 
-def test_build_default_messages_is_recommend_pair_plus_co(monkeypatch):
+def test_build_default_messages_is_recommend_pair_shakeout_plus_co(
+        monkeypatch):
     monkeypatch.setattr(notify.loader, "resolve_trade_date",
                         lambda date=None: "20260918")
     recommend_message = notify.FeishuMessage("【今日最终推荐】2026-09-18",
                                              ("今日无符合推荐条件的股票",), False)
     pair_message = notify.FeishuMessage("【趋势跌停+涨停洗盘】2026-09-18",
                                         ("今日无命中",), False)
+    shakeout_message = notify.FeishuMessage("【涨停洗盘明细】2026-09-18",
+                                            ("今日无命中",), False)
     co_message = notify.FeishuMessage("【多策略共振】2026-09-18",
                                       ("今日无共振",), False)
     monkeypatch.setattr(notify, "build_recommend_message",
                         lambda date, config=None: recommend_message)
     monkeypatch.setattr(notify, "build_pair_message",
                         lambda date: pair_message)
+    monkeypatch.setattr(notify, "build_limit_up_shakeout_message",
+                        lambda date: shakeout_message)
     monkeypatch.setattr(notify, "build_co_message",
                         lambda date: co_message)
 
     messages = notify.build_default_messages("20260918")
 
-    assert list(messages) == ["今日最终推荐", "趋势跌停+涨停洗盘", "多策略共振"]
+    assert list(messages) == [
+        "今日最终推荐", "趋势跌停+涨停洗盘", "涨停洗盘明细", "多策略共振"]
     assert messages["今日最终推荐"] is recommend_message
     assert messages["趋势跌停+涨停洗盘"] is pair_message
+    assert messages["涨停洗盘明细"] is shakeout_message
     assert messages["多策略共振"] is co_message
 
 

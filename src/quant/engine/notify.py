@@ -24,7 +24,9 @@ COMBINED_MESSAGE_KEY = "5日复合共振"
 COMBINED_BASE_STRATEGY = "rise_shrink_pullback"
 COMBINED_WINDOW_DAYS = 5
 PAIR_MESSAGE_KEY = "趋势跌停+涨停洗盘"
-PAIR_STRATEGIES = ("uptrend_limit_down", "limit_up_shakeout")
+LIMIT_UP_SHAKEOUT_STRATEGY = "limit_up_shakeout"
+PAIR_STRATEGIES = ("uptrend_limit_down", LIMIT_UP_SHAKEOUT_STRATEGY)
+LIMIT_UP_SHAKEOUT_MESSAGE_KEY = "涨停洗盘明细"
 RECOMMEND_MESSAGE_KEY = "今日最终推荐"
 ALERT_MESSAGE_KEY = "量化任务异常"
 RETRY_ATTEMPTS = 3
@@ -70,6 +72,12 @@ def _fmt(value, spec: str) -> str:
     if value is None or pd.isna(value):
         return "-"
     return format(float(value), spec)
+
+
+def _fmt_pct(value, spec: str = ".2f") -> str:
+    if value is None or pd.isna(value):
+        return "-"
+    return f"{format(float(value), spec)}%"
 
 
 def _format_stock(index: int, name, industry, raw_close) -> str:
@@ -168,6 +176,60 @@ def format_pair_message(trade_date: str, hits: pd.DataFrame) -> FeishuMessage:
         lines.append(f"{stock} — {labels}")
     return _finish(f"{title} 共 {len(events)} 只", lines, True,
                    template="green")
+
+
+def _format_shakeout_stock(index: int, name, industry, raw_close,
+                           volume_ratio, turnover_rate) -> str:
+    """涨停洗盘明细行：名称、信号日收盘价、行业、量比、换手率。"""
+    name_text = "-" if name is None or pd.isna(name) else f"**{name}**"
+    industry_text = "-" if industry is None or pd.isna(industry) else industry
+    return (f"{index}. {name_text} 收盘 {_fmt(raw_close, '.2f')} "
+            f"[{industry_text}] 量比 {_fmt(volume_ratio, '.2f')} "
+            f"换手率 {_fmt_pct(turnover_rate)}")
+
+
+def format_limit_up_shakeout_message(trade_date: str,
+                                     rows: pd.DataFrame) -> FeishuMessage:
+    """涨停洗盘明细卡片：按信号日量比升序展示收盘价、行业、量比、换手率。
+
+    量比使用 hit_limit_up_shakeout.volume_ratio，即
+    volume(T) / volume(T-1)；缺失值排在最后。换手率使用
+    hit_limit_up_shakeout.turnover_rate，单位为 %。
+    """
+    title = f"【{LIMIT_UP_SHAKEOUT_MESSAGE_KEY}】{_display_date(trade_date)}"
+    if rows.empty:
+        return FeishuMessage(title, ("今日无命中",), False)
+
+    work = rows.copy()
+    if "volume_ratio" in work.columns:
+        work["_sort_volume_ratio"] = pd.to_numeric(
+            work["volume_ratio"], errors="coerce")
+    else:
+        work["_sort_volume_ratio"] = float("nan")
+    if "rank" in work.columns:
+        work["_sort_rank"] = pd.to_numeric(work["rank"], errors="coerce")
+    else:
+        work["_sort_rank"] = float("nan")
+    if "ts_code" in work.columns:
+        work["_sort_code"] = work["ts_code"].astype(str)
+    else:
+        work["_sort_code"] = ""
+    work = work.sort_values(
+        ["_sort_volume_ratio", "_sort_rank", "_sort_code"],
+        ascending=[True, True, True],
+        na_position="last",
+        kind="stable",
+    )
+
+    lines = [
+        _format_shakeout_stock(
+            index, row.get("name"), row.get("industry"),
+            row.get("raw_close"), row.get("volume_ratio"),
+            row.get("turnover_rate"))
+        for index, (_, row) in enumerate(work.iterrows(), start=1)
+    ]
+    return _finish(f"{title} 命中 {len(work)} 只（按量比升序）", lines, True,
+                   template="turquoise")
 
 
 def render_text(message: FeishuMessage) -> str:
@@ -336,6 +398,19 @@ def build_pair_message(date: str | None = None) -> FeishuMessage:
     return format_pair_message(target, hits)
 
 
+def build_limit_up_shakeout_message(date: str | None = None) -> FeishuMessage:
+    """涨停洗盘明细卡片；命中表未追平时直接报错。"""
+    target = loader.resolve_trade_date(date)
+    _check_watermark(LIMIT_UP_SHAKEOUT_STRATEGY, target)
+    table = schemas.hit_table_name(LIMIT_UP_SHAKEOUT_STRATEGY)
+    rows = db.read_df(
+        f"SELECT name, industry, raw_close, volume_ratio, turnover_rate, "
+        f"`rank`, ts_code "
+        f"FROM `{table}` WHERE trade_date=%s ORDER BY `rank`, ts_code",
+        (target,))
+    return format_limit_up_shakeout_message(target, rows)
+
+
 def format_combined_message(trade_date: str, window_dates: list[str],
                             rise_rows: pd.DataFrame,
                             other_hits: pd.DataFrame) -> FeishuMessage:
@@ -484,11 +559,13 @@ def build_recommend_message(date: str | None = None,
 
 
 def build_default_messages(date: str | None = None) -> dict[str, FeishuMessage]:
-    """默认推送：今日最终推荐 + 趋势跌停/涨停洗盘 + 多策略共振三张卡。"""
+    """默认推送：今日最终推荐 + 趋势跌停/涨停洗盘 + 涨停洗盘明细
+    + 多策略共振四张卡。"""
     target = loader.resolve_trade_date(date)
     return {
         RECOMMEND_MESSAGE_KEY: build_recommend_message(target),
         PAIR_MESSAGE_KEY: build_pair_message(target),
+        LIMIT_UP_SHAKEOUT_MESSAGE_KEY: build_limit_up_shakeout_message(target),
         CO_MESSAGE_KEY: build_co_message(target),
     }
 
@@ -515,8 +592,9 @@ def notify_hits(strategy: str | None = None, date: str | None = None,
                 include_co: bool = True) -> dict[str, str]:
     """逐条推送飞书卡片；单条失败不中断，返回 {名称: 状态描述}。
 
-    strategy 为空时推默认三卡（今日最终推荐 + 趋势跌停/涨停洗盘 + 多策略共振）；
-    指定策略（或 all）时推各策略卡 + 共振卡（旧行为）。
+    strategy 为空时推默认四卡（今日最终推荐 + 趋势跌停/涨停洗盘
+    + 涨停洗盘明细 + 多策略共振）；指定策略（或 all）时推各策略卡
+    + 共振卡（旧行为）。
     组装卡片时若读库/网络异常，会自动重试 BUILD_ATTEMPTS 次。
     """
     settings = get_settings()
