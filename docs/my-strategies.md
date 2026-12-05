@@ -4,11 +4,11 @@
 
 ## 通用约定
 
-- **选股范围**：沪深主板（`60`/`00` 开头）、非 ST、上市 ≥60 个交易日、非停牌；`select`/`hits`/`backtest` 默认同口径（`--boards main`）。
+- **选股范围**：沪深主板（`60`/`00` 开头）、非 ST、上市 ≥60 个交易日、非停牌；`select`/`hits` 默认同口径（`--boards main`）。
 - **价格口径**：形态、均线、动量等一律使用**后复权价**（`open/high/low/close`，等效分红再投资）；**涨停/跌停判定使用不复权真实价** `raw_close`，并与交易所除权后的昨收 `raw_pre_close` 比较（或直接使用 `up_limit/down_limit`）。不能拿前一日原始收盘价作基准，否则除权缺口会被误判为涨跌停。
 - **单位**：`amount` 为千元（Tushare 原始单位，策略内乘 1000 换算为元）；`circ_mv` 为万元；`vol` 为手。
 - **参数配置**：代码内为默认值，实际生效值取 `configs/strategies/<策略名>.yaml`；`params` 含义见各策略的参数表。
-- **修改参数后必须重算历史命中表**：`uv run quant hits update -s <策略名> --from-date 2018-01-01`（八张命中表统一从 2018 年开始统计；详细流程见 README「策略变更标准操作流程」）。`quant select` 是实时计算，改完 yaml 立即生效、无需重算。
+- **修改参数后必须重算历史命中表**：`uv run quant hits update -s <策略名> --from-date 2018-01-01`（十张命中表默认从 2018 年开始统计；`limit_up_pullback` 例外，默认只从 2024-01-01 开始。详细流程见 README「策略变更标准操作流程」）。`quant select` 是实时计算，改完 yaml 立即生效、无需重算。
 - **暖机（warmup_days）**：引擎为每只股票在信号日之前额外加载的交易日数；信号日 T 实际可用的 K 线数为 `暖机 + 1`（含 T 当日）。行数不足时窗口值为 NaN、该日不产生信号。
 - **排序分与 rank**：每日命中股票按 `score` 降序编号为 `rank`。`score` 由策略的排序口径决定（多数为成交额），仅影响输出顺序与限量（`-n`），不影响是否命中。
 
@@ -24,8 +24,10 @@
 | 6 | `rps_breakout` | 120 日 RPS≥90 且接近 120 日高点 | 121 | RPS 值 | `window=120`, `rps_threshold=90`, `high_ratio=0.9`, `high_min_bars=60` |
 | 7 | `rise_shrink_pullback` | 近 M 日涨超 X% 后缩量阴线回调 | 11 | 成交额 | `rise_days=10`, `rise_pct=25.0`, `pullback_days=3`, `min_bearish=2`, `vol_shrink=0.80`, `bearish_mode=close_below_open` |
 | 8 | `limit_up_tight_breakout` | 涨停后窄幅缩量整理 N 日再放量涨停 | 11 | 成交额 | `min_gap_days=4`, `max_gap_days=10`, `limit_pct=0.095`, `range_pct=0.10`, `daily_pct=0.04`, `cumulative_pct=0.05`, `shrink_avg_ratio=0.60`, `shrink_max_ratio=0.80`, `breakout_avg_vol_ratio=2.0`, `breakout_base_vol_ratio=1.5` |
+| 9 | `resistance_breakout` | 70 日窄幅平台后放量长阳突破平台高点 | 71 | 涨幅 | `lookback_days=70`, `min_peak_days=10`, `max_range_pct=25.0`, `breakout_ratio=0.0`, `min_change_pct=5.0`, `volume_ratio=1.8`, `volume_ma_period=5` |
+| 10 | `limit_up_pullback` | 涨停后回调企稳，今日放量上涨的回马枪 | 21 | 量比 | `limit_up_lookback_days=15`, `limit_up_day_volume_ratio_threshold=1.5`, `pullback_range_max=0.30`, `volume_shrinkage_ratio_threshold=0.5`, `support_ratio_threshold=0.85`, `resistance_ratio_threshold=1.15`, `selection_day_rise_threshold=0.02`, `selection_day_volume_ratio_threshold=1.5`, `enable_over_ma5=false` |
 
-> 注：yaml 覆盖了代码默认值的策略：`ma_volume`（`vol_ma=10`、`vol_ratio=1.8`）、`rise_shrink_pullback`（`rise_pct=20.0`、`vol_shrink=0.85`）、`limit_up_tight_breakout`（`max_gap_days=20`、`daily_pct=0.70`、`shrink_avg_ratio=0.80`、`breakout_base_vol_ratio=1.0`，且 `range_pct`/`cumulative_pct`/`shrink_max_ratio`/`breakout_avg_vol_ratio` 设为 `unlimited`）；其余策略 yaml 与默认值一致。
+> 注：yaml 覆盖了代码默认值的策略：`ma_volume`（`vol_ma=10`、`vol_ratio=1.8`）、`rise_shrink_pullback`（`rise_pct=20.0`、`vol_shrink=0.85`）、`limit_up_tight_breakout`（`max_gap_days=20`、`daily_pct=0.70`、`shrink_avg_ratio=0.80`、`breakout_base_vol_ratio=1.0`，且 `range_pct`/`cumulative_pct`/`shrink_max_ratio`/`breakout_avg_vol_ratio` 设为 `unlimited`）、`resistance_breakout`（`min_change_pct=3.0`、`volume_ratio=1.2`）；其余策略 yaml 与默认值一致。
 
 ---
 
@@ -318,7 +320,143 @@
 
 ---
 
+## 9. ResistanceBreakout — 阻力位突破
+
+**定位**：长期窄幅震荡平台后，今日放量长阳突破平台高点；用“平台高点必须陈旧”过滤掉“昨天刚冲高、今天继续追”的假突破。
+
+### 参数
+
+| 参数 | 类型 | 默认 | 含义 | 说明 |
+|---|---|---|---|---|
+| `lookback_days` | int | 70 | 平台回溯交易日数 | 窗口为 T-70..T-1，**不含信号日 T** |
+| `min_peak_days` | int | 10 | 平台最高点最少距今交易日数 | 0 = 关闭；实现上要求最近 `min_peak_days-1` 天没有出现平台最高价 |
+| `max_range_pct` | float | 25.0 | 平台振幅上限（%） | `(平台最高-平台最低)/平台最低×100 <= 25`；0 = 关闭 |
+| `breakout_ratio` | float | 0.0 | 突破阈值 | 0 = 收盘 ≥平台高点；-0.02 = 允许到平台高点的 98% |
+| `min_change_pct` | float | 5.0 | 今日最小涨幅（%） | 严格大于；当前 YAML 为 3.0 |
+| `volume_ratio` | float | 1.8 | 今日量 / 前 N 日均量 | 前 `volume_ma_period` 日均量，**不含今日**；当前 YAML 为 1.2 |
+| `volume_ma_period` | int | 5 | 均量窗口 | |
+| `enable_ma_bullish` | bool | false | 是否要求均线多头排列 | MA短 > MA中 > MA长 |
+| `ma_short_period` / `ma_mid_period` / `ma_long_period` | int | 5 / 10 / 20 | 均线周期 | 仅 `enable_ma_bullish=true` 时生效 |
+
+### 选股条件（T 日为信号日）
+
+1. **平台窗口**：取 T 之前 `lookback_days` 根 K 线（不含 T），计算平台最高 `win_high` 与平台最低 `win_low`。
+2. **平台振幅**：`(win_high - win_low) / win_low * 100 <= max_range_pct`；`max_range_pct=0` 时跳过。
+3. **高点陈旧**：最近 `min_peak_days-1` 个交易日内不得出现平台最高价；等价于平台高点距今 ≥ `min_peak_days`。对并列高点比“首次出现位置”更严格；`min_peak_days=0` 时跳过。
+4. **突破**：`close(T) >= win_high * (1 + breakout_ratio)`。
+5. **今日强度**：`close(T)/close(T-1) - 1 > min_change_pct/100`。
+6. **放量**：`vol(T) >= mean(vol(T-volume_ma_period..T-1)) * volume_ratio`。
+7. **可选均线**：`MA短(T) > MA中(T) > MA长(T)`。
+
+### 说明
+
+- 暖机 = `max(lookback_days, volume_ma_period, ma_long_period) + 1`；默认 71。
+- 排序：按 **`change_pct` 降序**，今日涨幅最大的 `rank=1`；同涨幅按代码稳定排序。
+- 命中表：`hit_resistance_breakout`，默认从 **2018-01-01** 开始记录；如需重算全部历史执行 `uv run quant hits update -s resistance_breakout --from-date 2018-01-01`。
+- 平台高点“陈旧”用最近窗口判断，不依赖 `idxmax`，因此不会把并列高点中的旧点误当成“高点已很久”。这与 KHunter 版本略有差异，方向更严格。
+- `breakout_ratio` 设为负数时允许“接近突破”提前入选；设为正数则要求更大幅度的突破。
+
+### 命中表专用列
+
+`hit_resistance_breakout` 不使用通用 hit 表的 `score/prev_hit/hit_3d/...`，列结构为：
+
+| 列 | 含义 |
+|---|---|
+| `ts_code` / `trade_date` | 股票代码 / 信号日 |
+| `rank` | 当日按 `change_pct` 降序的排名 |
+| `name` / `industry` | 名称 / 行业快照 |
+| `close` / `raw_close` | 后复权收盘 / 不复权收盘 |
+| `amount` | 成交额（千元） |
+| `params` | 策略参数 JSON 快照 |
+| `peak_days` | 平台最高点距今交易日数（最近一次出现） |
+| `range_pct` | 平台振幅（%） |
+| `change_pct` | 信号日涨幅（%） |
+| `volume_ratio` | 信号日量 / 前 `volume_ma_period` 日均量 |
+| `is_ma_bullish` | 实际是否 MA短>MA中>MA长（是/否） |
+| `market_cap` | 今日流通市值（亿元） |
+
+### 调参影响
+
+- `lookback_days` 调大 → 平台更长、突破更难；调小 → 更偏短期突破。
+- `max_range_pct` 调小 → 平台必须更窄；0 = 不限制振幅。
+- `min_peak_days` 调大 → 更严格地排除“近日已冲高”的假突破；0 = 不限制。
+- `min_change_pct` / `volume_ratio` 调大 → 突破日必须更强、更放量。
+- 启用 `enable_ma_bullish` 会进一步要求趋势向上，信号更少。
+
+---
+
+## 10. LimitUpPullback — 涨停回马枪
+
+**定位**：涨停后回调区间内企稳，今日（信号日）放量上涨的“回马枪”形态。
+
+### 参数
+
+| 参数 | 类型 | 默认 | 含义 | 说明 |
+|---|---|---|---|---|
+| `limit_up_lookback_days` | int | 15 | 涨停回溯天数 | 不含今日；最近一根满足放量条件的涨停须在该窗口内 |
+| `limit_up_day_volume_ratio_threshold` | float | 1.5 | 涨停日放量下限 | 涨停日量 / 前 5 日均量（不含涨停日） |
+| `pullback_range_max` | float | 0.30 | 回调幅度上限 | 回调窗口最高→最低回撤比例 ≤30% |
+| `volume_shrinkage_ratio_threshold` | float | 0.50 | 缩量比例 | 回调窗口至少一日量 ≤ 涨停日量 × 50% |
+| `support_ratio_threshold` | float | 0.85 | 支撑比例 | 回调窗口所有收盘 ≥ 涨停收盘 × 0.85 |
+| `resistance_ratio_threshold` | float | 1.15 | 阻力比例 | 回调窗口所有收盘 ≤ 涨停收盘 × 1.15 |
+| `selection_day_rise_threshold` | float | 0.02 | 信号日最小涨幅 | 严格大于 2%（相对昨收） |
+| `selection_day_volume_ratio_threshold` | float | 1.5 | 信号日量能下限 | 今日量 / 前 5 日均量（不含今日） |
+| `enable_over_ma5` | bool | false | 是否要求站上 MA5 | 只影响是否出信号；命中表始终记录真实值 |
+
+### 选股条件（T 为信号日）
+
+1. **涨停确认**：最近 `limit_up_lookback_days`（15）个交易日内（不含 T），至少有一根涨停 K 线；该日成交量 ≥ 前 5 日均量 × `limit_up_day_volume_ratio_threshold`。实现上取**最近一根同时满足放量条件的涨停**作为锚点。
+2. **回调窗口**：涨停日的次日 .. T（含 T，不含涨停日），共 `k` 个交易日；`k = trading_days_since_limit_up`。
+3. **回调幅度**：`(窗口最高价 - 窗口最低价) / 窗口最高价 <= pullback_range_max`。
+4. **支撑/阻力**：窗口内所有收盘 ≥ 涨停收盘 × `support_ratio_threshold`，且 ≤ 涨停收盘 × `resistance_ratio_threshold`。
+5. **回调确认**：窗口内至少有一根收盘价低于涨停收盘价。
+6. **缩量**：窗口内至少有一日成交量 ≤ 涨停日成交量 × `volume_shrinkage_ratio_threshold`。
+7. **信号日**：
+   - `close(T)/close(T-1) - 1 > selection_day_rise_threshold`；
+   - `vol(T) / mean(vol(T-5..T-1)) >= selection_day_volume_ratio_threshold`；
+   - 若 `enable_over_ma5=true`，还要求 `close(T) > MA5(T)`。
+
+### 说明
+
+- 暖机 = `max(limit_up_lookback_days + 5, 5) + 1`；默认 21。
+- 排序：按 **`selection_day_volume_ratio` 降序**，今日量比最大的 `rank=1`；同量比按代码稳定排序。`select` 的 `rank()` 也返回该量比，与命中表一致。
+- 涨停判定优先用 `stk_limit.up_limit` 精确价（`raw_close >= up_limit - 1e-9`）；缺失时回落到主板 9.5%。
+- 命中表 `hit_limit_up_pullback`，默认只从 **2024-01-01** 开始记录。
+- **口径提醒**：原始条件第 7 条文字写的是“今日量 ≥ 昨日量 × 1.5”，但参数说明和命中表列都定义为“今日量 / 前 5 日均量（不含今日）”。本实现采用**前 5 日均量**口径；若要改成昨日量，只需改 `_scan()` 里 `vol_base` 的比较对象。
+- `pullback_range` 存的是**比例**（如 0.05 = 5%）；`selection_day_rise` 存的是**百分数**（如 2.83 = 2.83%）。
+
+### 命中表专用列
+
+`hit_limit_up_pullback` 不使用通用 hit 表的 `score/prev_hit/hit_3d/...`：
+
+| 列 | 含义 |
+|---|---|
+| `ts_code` / `trade_date` | 股票代码 / 信号日 |
+| `rank` | 当日按 `selection_day_volume_ratio` 降序的排名 |
+| `name` / `industry` | 名称 / 行业快照 |
+| `close` / `raw_close` | 后复权收盘 / 不复权收盘 |
+| `amount` | 成交额（千元） |
+| `params` | 策略参数 JSON 快照 |
+| `trading_days_since_limit_up` | 找到的涨停距今天数（昨天=1） |
+| `limit_up_day_volume_ratio` | 涨停日量 / 前 5 日均量 |
+| `selection_day_rise` | 信号日涨幅（%） |
+| `selection_day_volume_ratio` | 信号日量 / 前 5 日均量 |
+| `is_over_ma5` | 信号日是否站上 MA5（是/否） |
+| `market_capitalization` | 信号日流通市值（亿元） |
+| `pullback_range` | 回调窗口最高→最低回撤比例 |
+
+### 调参影响
+
+- `limit_up_lookback_days` 调大 → 允许更早的涨停作为锚点，信号增多。
+- `limit_up_day_volume_ratio_threshold` 调大 → 只做涨停日明显放量的标的。
+- `pullback_range_max` 调小 → 回调必须更窄；调大 → 容忍更深回调。
+- `support_ratio_threshold` 调高 → 回调必须更贴近涨停收盘；`resistance_ratio_threshold` 调低 → 不允许反弹过高。
+- `selection_day_rise_threshold` / `selection_day_volume_ratio_threshold` 调大 → 信号日必须更强、更放量。
+- `enable_over_ma5=true` → 额外要求站上 MA5，信号更少。
+
+---
+
 ## 附：参数与命中表
 
-- 命中表 `hit_<策略>` 的 `score` 列即上述排序分，`rank` 为按 `score` 降序的当日序号；`params` 列保存该次运行时的策略参数 JSON 快照，可直接用表内数据复核参数。
-- 回测与两日/共振表现报告读取的也是这套 `score/rank` 与信号口径；修改参数或逻辑后，历史表现结论需要重算命中表后重新生成（见 README「策略变更标准操作流程」）。
+- 通用命中表 `hit_<策略>` 的 `score` 列即上述排序分，`rank` 为按 `score` 降序的当日序号；`params` 列保存该次运行时的策略参数 JSON 快照，可直接用表内数据复核参数。`hit_resistance_breakout` / `hit_limit_up_pullback` 例外：无 `score`，`rank` 分别按 `change_pct` / `selection_day_volume_ratio` 降序，专用列见各自章节。
+- 两日/共振表现报告读取的也是这套 `score/rank` 与信号口径；修改参数或逻辑后，历史表现结论需要重算命中表后重新生成（见 README「策略变更标准操作流程」）。

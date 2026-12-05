@@ -1,11 +1,11 @@
 # my-a-stock-quant
 
-个人 A 股量化选股与回测系统：Tushare 日线数据 → MySQL（本机或阿里云 RDS）→ 本地 Parquet 缓存 → 策略选股 / 回测报告。
+个人 A 股量化选股系统：Tushare 日线数据 → MySQL（本机或阿里云 RDS）→ 本地 Parquet 缓存 → 策略选股与命中表报告。
 
 ## 环境准备
 
 1. 安装 [uv](https://docs.astral.sh/uv/)，执行 `uv sync`
-2. 复制 `.env.example` 为 `.env`，填入 MySQL 连接（本机或阿里云 RDS，变量名沿用 `aliyun_rds_*`）与 Tushare token（飞书通知可选：填 `feishu_webhook_url`，机器人开启签名校验再加 `feishu_webhook_secret`，见「飞书通知」）
+2. 复制 `.env.example` 为 `.env`，填入 MySQL 连接（本机或阿里云 RDS，变量名沿用 `aliyun_rds_*`）与 Tushare token（飞书通知可选：填 `feishu_webhook_url`，webhook 开启签名校验再加 `feishu_webhook_secret`，见「飞书通知」）
 3. `uv run quant data init-db` 建表
 4. `uv run quant data update` 首次全量入库（缺省按交易日历增量，可中断续跑）
 
@@ -18,7 +18,6 @@ uv run quant list                                # 已注册策略
 uv run quant select -s ma_volume                 # 选股（默认最新交易日、只选主板、输出全部命中）
 uv run quant select -s ma_volume -n 50           # 只输出前 50 只
 uv run quant select -s ma_volume --boards all    # 不限板块（main,gem,star,bse 可逗号组合）
-uv run quant backtest -s ma_volume --start 2021-01-01 --end 2026-10-23   # 示例区间；默认等权买入全部信号股
 uv run quant hits update -s all                  # 回填/增量写入 hit_<策略> 历史命中表
 uv run quant limit update                        # 回填/增量写入主板涨停、跌停股表
 uv run quant recommend                           # 显示当日最终推荐（七个指数闸门 + 分层，只读不推送）
@@ -39,34 +38,22 @@ uv run quant notify          # 6. 飞书推送默认三张卡（可选）
 
 - 更新与推送彼此独立：`notify -s ...` 只读命中表；默认模式的“今日最终推荐”还会读取本地 `index_daily` 缓存（不会自动刷新），请确保缓存已到目标日期。推送已入库的历史日期用 `-d`，无需先跑数据更新；推送前可用 `--dry-run` 预览
 - `tmp_scripts/daily_update.py` 一键执行盘后流程（`--skip-notify` 可只更新不推送；非交易日自动跳过推送；`tmp_scripts/` 已纳入版本管理）
-- 定时任务（Windows 任务计划程序）：任务名 `MyAStockQuant_DailyUpdate`，每周一至周五 **17:30** 运行 `tmp_scripts/daily_update_task.cmd`（内部调用 `daily_update.py`，日志追加到 `logs/daily_update.log`）；任务为交互式运行（需处于登录状态），某步失败会返回非零退出码且不推送，稍后手动重跑即可
+- 定时任务（Windows 任务计划程序）：任务名 `MyAStockQuant_DailyUpdate`，每周一至周五 **17:30** 运行 `tmp_scripts/daily_update_task.cmd`（内部调用 `daily_update.py`，日志追加到 `logs/daily_update.log`）；任务为交互式运行（需处于登录状态），某步失败会返回非零退出码、不推送当日卡片，并给飞书发一张红色“量化任务异常”告警卡，稍后手动重跑即可。MySQL 建连瞬断（2003/2013）会自动重试 2 次
 
   ```powershell
   schtasks /Change /TN "MyAStockQuant_DailyUpdate" /ST 18:00    # 调整执行时间
   schtasks /Query /TN "MyAStockQuant_DailyUpdate" /V /FO LIST   # 查看状态与下次运行时间
   ```
 
-## 飞书问数机器人（@机器人提问）
-
-在飞书群 @机器人 提问，例如"博敏电子最近几天命中策略的情况"，机器人会用大模型生成只读 SQL、
-查库后以卡片回复（一句话结论 + 数据表格；不展示 SQL 与行数）。
-
-```bash
-uv run quant bot ask "博敏电子最近几天命中策略的情况"   # 本地跑通链路，不连飞书
-uv run quant bot serve                                  # 启动长连接常驻（前台，Ctrl+C 退出）
-```
-
-- 需要 `.env` 配置 `feishu_app_id`、`feishu_app_secret`、`deepseek_api_key`（可选 `deepseek_base_url`、`deepseek_model`）
-- 飞书开放平台需把事件订阅方式设为「长连接」、订阅 `im.message.receive_v1`，并开通 `im:message:send_as_bot`（回复）与私聊 `im:message` 权限；群聊**只**授 `im:message.group_at_msg:readonly`（仅接收 @机器人 的消息，避免机器人响应群里未 @ 的普通消息）后发布版本
-- 安全边界：只允许单条 `SELECT`/`WITH`、表白名单（`schemas` 中 23 张业务表：13 张源表含 `ingest_log` + 8 张 `hit_*` + 2 张 `limit_*_daily`）、`START TRANSACTION READ ONLY`、结果最多 200 行、查询超时 15 秒
-
 ## 策略历史命中（hit_&lt;策略&gt;）
 
-- `uv run quant hits update -s all` 把每个策略历史上每日全部命中的股票写入对应 `hit_<策略名>` 表；默认从 2018-01-01 回填（与行情数据起点一致），水位线存 `ingest_log`，可增量续跑、幂等重跑；八张表统一按 2018 年以来的行情统计。已有旧表（水位线停留在 2024）时需显式 `--from-date 2018-01-01` 才能补齐历史
+- `uv run quant hits update -s all` 把每个策略历史上每日全部命中的股票写入对应 `hit_<策略名>` 表；默认从 2018-01-01 回填（与行情数据起点一致），水位线存 `ingest_log`，可增量续跑、幂等重跑。`limit_up_pullback` 例外：默认只从 2024-01-01 开始记录，需要全历史时显式传 `--from-date 2018-01-01`。已有旧表（水位线停留在 2024）时需显式 `--from-date 2018-01-01` 才能补齐历史
 - 显式传 `--from-date` 视为重算：先清空该区间旧命中再重新计算（策略口径调整后用它刷新历史）
-- 默认口径与 `select` 一致（沪深主板、非ST、上市≥60日、非停牌；`select` 可用 `--boards` 放宽）：`rank` 按 score 降序编号，`score` 为该策略排序分（成交额 / 流通市值 / RPS），`params` 保存当次运行的策略参数快照
-- 字段：`industry`（行业快照）、`prev_hit`（同策略上一交易日是否命中）、`hit_3d/hit_5d/hit_10d`（同策略前 3/5/10 个交易日命中天数，不含当日、停牌日占窗口）、`streak`（同策略连续命中天数，含当日）
-- 历史列只统计**表内已记录的命中**（八张表自 2018-01-02 起；受各策略暖机影响，部分策略的首个信号会晚于该日），每行都可用表自身复核；命中计算加载完整历史面板，结果与水位线、重跑次数无关（单日 `select` 对暖机期内长期停牌股可能略有差异）
+- 默认口径与 `select` 一致（沪深主板、非ST、上市≥60日、非停牌；`select` 可用 `--boards` 放宽）：`rank` 按 score 降序编号，`score` 为该策略排序分（成交额 / 流通市值 / RPS），`params` 保存当次运行的策略参数快照。`hit_resistance_breakout` / `hit_limit_up_pullback` 使用专用列（无 `score`/`prev_hit` 等），`rank` 分别按 `change_pct` / `selection_day_volume_ratio` 降序编号
+- 字段（通用表）：`industry`（行业快照）、`prev_hit`（同策略上一交易日是否命中）、`hit_3d/hit_5d/hit_10d`（同策略前 3/5/10 个交易日命中天数，不含当日、停牌日占窗口）、`streak`（同策略连续命中天数，含当日）
+- `hit_resistance_breakout` 专用字段：`peak_days`（平台最高点距今交易日数）、`range_pct`（平台振幅%）、`change_pct`（信号日涨幅%）、`volume_ratio`（信号日量 / 前 N 日均量）、`is_ma_bullish`（是/否）、`market_cap`（今日流通市值，亿元）
+- `hit_limit_up_pullback` 专用字段：`trading_days_since_limit_up`（涨停距今天数）、`limit_up_day_volume_ratio`（涨停日量 / 前 5 日均量）、`selection_day_rise`（信号日涨幅%）、`selection_day_volume_ratio`（信号日量 / 前 5 日均量）、`is_over_ma5`（是/否）、`market_capitalization`（今日流通市值，亿元）、`pullback_range`（回调窗口最高→最低回撤比例）
+- 通用表的历史列（`prev_hit/hit_3d/...`）只统计**表内已记录的命中**（自 2018-01-02 起；受各策略暖机影响，部分策略的首个信号会晚于该日），每行都可用表自身复核；命中计算加载完整历史面板，结果与水位线、重跑次数无关（单日 `select` 对暖机期内长期停牌股可能略有差异）
 - 命中表是派生数据：不参与 Tushare 抓取、本地 Parquet 缓存与夜间全量重建清空；`quant data status` 可查看行数与水位线
 
 ## 涨跌停股（limit_*_daily）
@@ -97,7 +84,7 @@ uv run quant bot serve                                  # 启动长连接常驻�
 - 参考：`stock_basic`（股票基础信息）、`trade_cal`（交易日历）、`namechange`（名称变更）
 - 新增：`stock_company`（上市公司基本信息）、`new_share`（IPO 新股列表）、`stk_holdertrade`（股东增减持，按公告日逐自然日抓取）
 - 派生：`limit_up_daily`（主板收盘涨停股）、`limit_down_daily`（主板收盘跌停股），由 `quant limit update` 从行情推导
-- 全库共 23 张表：13 张源表含 `ingest_log` + 8 张 `hit_*` + 2 张 `limit_*_daily`（原 Web 平台的 `strategy_definitions` / `backtest_runs` / `backtest_trades` 已下线删除，代码不再创建）
+- 全库共 25 张表：13 张源表含 `ingest_log` + 10 张 `hit_*` + 2 张 `limit_*_daily`
 - `loader` 以 `stock_basic` 的 `ts_code` 为准过滤行情；Tushare 代码变更留下的旧代码别名（如 `000022.SZ`、`000043.SZ`、`300114.SZ`）不会进入行情面板
 
 ### 升级/补数据
@@ -145,16 +132,17 @@ uv run python tmp_scripts/rebuild_data.py --skip-truncate    # 中断后不清�
 | `rps_breakout` | 120 日 RPS≥90 且接近 120 日高点 | RPS |
 | `rise_shrink_pullback` | 近 10 日涨超 20% 后缩量阴线回调 | 成交额 |
 | `limit_up_tight_breakout` | 涨停后窄幅缩量整理 N 日再放量涨停 | 成交额 |
+| `resistance_breakout` | 70 日窄幅平台后放量长阳突破平台高点 | 涨幅 |
+| `limit_up_pullback` | 涨停后回调企稳，今日放量上涨的回马枪 | 量比 |
 
 - `configs/strategies/<策略名>.yaml`：策略参数（CLI 会自动读取同名文件）
 - `uv run quant list` 展示的是代码默认参数；实际生效值以 `configs/strategies/<策略名>.yaml` 为准
-- `configs/backtest/default.yaml`：回测默认参数（费用、调仓、持仓数、股票池过滤等）；`top_n` 留空 = 等权买入当日全部信号股，填数字（或 `-n`，`0` 表示全部）则限制持仓数量
 - 新增/修改/暂时禁用/删除策略：见下方「策略变更标准操作流程」
 - 因果约定（重要）：`generate_signals` 收到的是该股票整段已加载历史（含信号日之后的行情），策略必须只使用每行 `trade_date` 及之前的数据，禁止负向 `shift`、全序列归一化、反向窗口等引用未来行情的写法
 
 ## 策略变更标准操作流程
 
-策略的派生数据只有一张表：`hit_<策略>`（`select`/`backtest` 运行时现算；性能/共振报告读取命中表后现算，无需额外派生表）。以下操作全部幂等、可重跑。
+策略的派生数据只有一张表：`hit_<策略>`（`select` 运行时现算；性能/共振报告读取命中表后现算，无需额外派生表）。以下操作全部幂等、可重跑。
 
 ### 新增策略
 
@@ -182,7 +170,7 @@ uv run python tmp_scripts/rebuild_data.py --skip-truncate    # 中断后不清�
   ```
 
 - 重算会先删除区间旧行；想保留旧口径结果做对比，先备份：`CREATE TABLE hit_<名称>_bak AS SELECT * FROM hit_<名称>;`
-- 重算后可复核：用交易日历重算历史列自洽性，并与 `uv run quant select -s <名称>` 当日结果逐代码比对；依赖命中表的报告/回测按需重跑
+- 重算后可复核：用交易日历重算历史列自洽性，并与 `uv run quant select -s <名称>` 当日结果逐代码比对；依赖命中表的报告按需重跑
 - 改了 `Params` 字段需同步 yaml；`warmup_days` 变化无需特殊处理（命中计算总是加载完整历史面板）
 
 ### 暂时禁用策略
@@ -191,7 +179,7 @@ uv run python tmp_scripts/rebuild_data.py --skip-truncate    # 中断后不清�
 
 1. 策略文件改名：`src/quant/strategies/<名称>.py` → `_<名称>.py`（下划线开头会被自动发现跳过，策略即从 `quant list`、`hits update -s all` 中消失）
 2. 测试文件同步改名：`tests/test_strategy_<名称>.py` → `_test_strategy_<名称>.py`（pytest 不收集下划线开头的文件，避免因策略未注册而失败）
-3. `src/quant/data/schemas.py` 的 `HIT_STRATEGIES` 移除该名；`tests/test_schemas.py` 元组断言同步——共振报告、通用回测、本地 `tmp_scripts/daily_update.py` 随即不再包含该策略
+3. `src/quant/data/schemas.py` 的 `HIT_STRATEGIES` 移除该名；`tests/test_schemas.py` 元组断言同步——共振报告和本地 `tmp_scripts/daily_update.py` 随即不再包含该策略
 4. 以下内容都不要动：`configs/strategies/<名称>.yaml`、数据库表 `hit_<名称>`、`ingest_log` 中 `hit_<名称>` 的水位线
 5. 验证：`uv run quant list` 不再出现、`uv run pytest -q` 通过；本地 `tmp_scripts/daily_update.py` 不会把该表误报为"未追平"
 6. 恢复启用：文件改回原名、名字加回 `HIT_STRATEGIES`（测试同步），然后从旧水位线自动补齐禁用期间缺失的数据：
@@ -217,18 +205,9 @@ uv run python tmp_scripts/rebuild_data.py --skip-truncate    # 中断后不清�
 
 > 表删除后数据不可恢复，想留档先备份：`CREATE TABLE hit_<名称>_bak AS SELECT * FROM hit_<名称>;`
 
-## 回测约定（重要）
-
-- 信号在调仓日收盘产生，次日开盘成交；涨停买不进、跌停卖不掉顺延、T+1、整手规则均已实现
-- 默认等权买入当日全部信号股（每只目标金额 = 总权益 / 信号数量），可用 `configs/backtest/default.yaml` 的 `top_n` 或 `-n` 限制持仓数量
-- 成交与估值使用后复权价，等效分红再投资；涨跌停/停牌判定使用原始价
-- 后复权价 = 原始价 × Tushare `adj_factor`（以数据起点为基准、逐次含分红送转）；不同软件的后复权绝对值因基准与事件口径不同可能不同，跨平台比较请用涨跌幅/区间收益率
-- 回测基准由 `configs/backtest/default.yaml` 的 `benchmark:` 配置，默认 `000300.SH`（沪深300）；`index_daily` 已入库的 8 个指数均可切换为基准
-
 ## 输出位置
 
 - `outputs/select/<日期>_<策略>.csv`：`quant select` 选股结果
-- `outputs/backtest/<策略>_<时间戳>/`：回测权益 `equity.csv`、成交 `trades.csv`、指标 `metrics.json` 与净值图 `equity.png`
 - `outputs/limitup_shakeout_*_<时间戳>/`：`tmp_scripts/limitup_shakeout_*.py` 研究脚本生成的报告、CSV 与图
 - Parquet 缓存 `data_cache/`、日志 `logs/`、报告 `outputs/` 均已 gitignore；`tmp_scripts/` 已纳入版本管理
 
@@ -239,8 +218,8 @@ uv run pytest                              # 单元测试
 $env:RUN_INTEGRATION=1; uv run pytest -m integration   # 真实 MySQL/Tushare 集成测试
 ```
 
-- 覆盖范围含回测引擎（`test_backtest.py`）与因果性测试（仅用 T 日数据、T+1 结构性等）
+- 覆盖范围含因果性测试（策略仅用 T 日及之前数据）
 
 ## 风险提示
 
-本系统仅用于个人研究与学习，不构成任何投资建议。回测结果不代表未来收益。
+本系统仅用于个人研究与学习，不构成任何投资建议。历史选股结果不代表未来收益。
