@@ -11,7 +11,7 @@
   - `uv run pytest tests/test_hits.py::test_name -q`（单个测试）
   - `$env:RUN_INTEGRATION=1; uv run pytest -m integration`（真实 MySQL/Tushare）
 - 保持现有风格：CLI/帮助/日志/用户文案和文档用中文；提交信息用英文 Conventional Commits（`fix: ...`、`feat: ...`、`docs: ...`）。
-- 本地网络环境：有时会开启代理，代理使用的端口是不固定的。此外值得一提的是，代理可能不稳定，有时不可用。推送失败先检查 `http.proxy`；代理未启动时可临时直连：`git -c http.proxy= -c https.proxy= push`。
+- 本地网络环境：代理软件偶尔开启，端口不固定且可能不可用。不要在全局 Git 配置里写死 `http.proxy`（当前已移除，默认直连）。直连可用时直接 `git push`；需要代理时只对本次命令指定当前端口：`git -c http.proxy=http://127.0.0.1:<port> -c https.proxy=http://127.0.0.1:<port> push`，或临时设置 `HTTPS_PROXY`。推送卡住/失败时可临时清空代理排查：`git -c http.proxy= -c https.proxy= push`。
 
 ## 入口与数据流
 
