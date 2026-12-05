@@ -1,6 +1,8 @@
 from types import SimpleNamespace
 
 import pandas as pd
+import pymysql
+import pytest
 
 from quant.data import db
 
@@ -26,6 +28,76 @@ def test_get_connection_sets_timeouts(monkeypatch):
     assert captured["read_timeout"] == db.READ_TIMEOUT_SECONDS
     assert captured["write_timeout"] == db.WRITE_TIMEOUT_SECONDS
     assert captured["host"] == "db.example.com"
+
+
+def test_get_connection_retries_transient_handshake_timeouts(monkeypatch):
+    attempts = []
+    sleeps = []
+
+    def fake_connect(**kwargs):
+        attempts.append(1)
+        if len(attempts) < db.CONNECT_ATTEMPTS:
+            raise pymysql.err.OperationalError(
+                2013, "Lost connection to MySQL server during query (timed out)")
+        return object()
+
+    monkeypatch.setattr(db.pymysql, "connect", fake_connect)
+    monkeypatch.setattr(db.time, "sleep", lambda seconds: sleeps.append(seconds))
+    monkeypatch.setattr(db, "get_settings",
+                        lambda: SimpleNamespace(aliyun_rds_host="db.example.com",
+                                                aliyun_rds_port=3306,
+                                                aliyun_rds_user="user",
+                                                aliyun_rds_passport="pw",
+                                                aliyun_rds_database="quant"))
+
+    db.get_connection()
+
+    assert len(attempts) == db.CONNECT_ATTEMPTS
+    assert sleeps == list(db.CONNECT_RETRY_DELAYS)
+
+
+def test_get_connection_raises_after_retries_exhausted(monkeypatch):
+    attempts = []
+
+    def fake_connect(**kwargs):
+        attempts.append(1)
+        raise pymysql.err.OperationalError(2003, "Can't connect to MySQL server")
+
+    monkeypatch.setattr(db.pymysql, "connect", fake_connect)
+    monkeypatch.setattr(db.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(db, "get_settings",
+                        lambda: SimpleNamespace(aliyun_rds_host="db.example.com",
+                                                aliyun_rds_port=3306,
+                                                aliyun_rds_user="user",
+                                                aliyun_rds_passport="pw",
+                                                aliyun_rds_database="quant"))
+
+    with pytest.raises(pymysql.err.OperationalError, match="2003"):
+        db.get_connection()
+
+    assert len(attempts) == db.CONNECT_ATTEMPTS
+
+
+def test_get_connection_does_not_retry_auth_errors(monkeypatch):
+    attempts = []
+
+    def fake_connect(**kwargs):
+        attempts.append(1)
+        raise pymysql.err.OperationalError(1045, "Access denied")
+
+    monkeypatch.setattr(db.pymysql, "connect", fake_connect)
+    monkeypatch.setattr(db.time, "sleep", lambda seconds: pytest.fail("不应重试"))
+    monkeypatch.setattr(db, "get_settings",
+                        lambda: SimpleNamespace(aliyun_rds_host="db.example.com",
+                                                aliyun_rds_port=3306,
+                                                aliyun_rds_user="user",
+                                                aliyun_rds_passport="pw",
+                                                aliyun_rds_database="quant"))
+
+    with pytest.raises(pymysql.err.OperationalError, match="1045"):
+        db.get_connection()
+
+    assert len(attempts) == 1
 
 
 def test_build_upsert_sql():

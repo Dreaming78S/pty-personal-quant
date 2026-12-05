@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import logging
+import time
 from collections.abc import Iterable, Sequence
 
 import pandas as pd
@@ -12,21 +14,40 @@ CONNECT_TIMEOUT_SECONDS = 10
 READ_TIMEOUT_SECONDS = 300
 WRITE_TIMEOUT_SECONDS = 300
 
+# 建连瞬断（RDS 抖动、握手超时）自动重试；只重试建连，不重试已执行的语句。
+CONNECT_ATTEMPTS = 3
+CONNECT_RETRY_DELAYS = (2.0, 5.0)
+RETRYABLE_CONNECT_CODES = (2003, 2013)
+
+logger = logging.getLogger(__name__)
+
 
 def get_connection() -> pymysql.connections.Connection:
     s = get_settings()
-    return pymysql.connect(
-        host=s.aliyun_rds_host,
-        port=s.aliyun_rds_port,
-        user=s.aliyun_rds_user,
-        password=s.aliyun_rds_passport,
-        database=s.aliyun_rds_database,
-        charset="utf8mb4",
-        autocommit=False,
-        connect_timeout=CONNECT_TIMEOUT_SECONDS,
-        read_timeout=READ_TIMEOUT_SECONDS,
-        write_timeout=WRITE_TIMEOUT_SECONDS,
-    )
+    for attempt in range(1, CONNECT_ATTEMPTS + 1):
+        try:
+            return pymysql.connect(
+                host=s.aliyun_rds_host,
+                port=s.aliyun_rds_port,
+                user=s.aliyun_rds_user,
+                password=s.aliyun_rds_passport,
+                database=s.aliyun_rds_database,
+                charset="utf8mb4",
+                autocommit=False,
+                connect_timeout=CONNECT_TIMEOUT_SECONDS,
+                read_timeout=READ_TIMEOUT_SECONDS,
+                write_timeout=WRITE_TIMEOUT_SECONDS,
+            )
+        except pymysql.err.OperationalError as exc:
+            code = exc.args[0] if exc.args else None
+            if code not in RETRYABLE_CONNECT_CODES or attempt == CONNECT_ATTEMPTS:
+                raise
+            delay = CONNECT_RETRY_DELAYS[
+                min(attempt - 1, len(CONNECT_RETRY_DELAYS) - 1)]
+            logger.warning("MySQL 建连失败（第 %d/%d 次）：%s，%.0f 秒后重试",
+                           attempt, CONNECT_ATTEMPTS, exc, delay)
+            time.sleep(delay)
+    raise RuntimeError("unreachable")  # pragma: no cover
 
 
 def build_upsert_sql(table: str, columns: list[str]) -> str:
