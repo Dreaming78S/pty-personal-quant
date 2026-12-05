@@ -95,7 +95,7 @@ sys.path.insert(0, str(TMP_DIR))
 os.chdir(ROOT)
 
 from quant.data import db  # noqa: E402
-from quant.engine.exit_tiers import (  # noqa: E402
+from quant.research.exit_tiers import (  # noqa: E402
     apply_exit_tier_codes,
     apply_exit_thresholds,
     format_tiers_summary,

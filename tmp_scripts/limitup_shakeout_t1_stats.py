@@ -41,7 +41,7 @@ sys.path.insert(0, str(TMP_DIR))
 os.chdir(ROOT)
 
 from quant.data import db  # noqa: E402
-from quant.engine.exit_tiers import DEFAULT_EXIT_TIERS  # noqa: E402
+from quant.research.exit_tiers import DEFAULT_EXIT_TIERS  # noqa: E402
 
 import limitup_shakeout_returns as filtered  # noqa: E402
 

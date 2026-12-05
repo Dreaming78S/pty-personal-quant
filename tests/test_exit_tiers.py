@@ -1,4 +1,4 @@
-"""quant.engine.exit_tiers 动态止盈分段的单元测试（离线）。
+"""quant.research.exit_tiers 动态止盈分段的单元测试（离线）。
 
 具体边界断言使用固定样例 SAMPLE_TIERS，不依赖 DEFAULT_EXIT_TIERS 的取值，
 调整默认分档不需要改测试；对默认分档只做结构一致性校验。
@@ -12,7 +12,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from quant.engine.exit_tiers import (
+from quant.research.exit_tiers import (
     DEFAULT_EXIT_TIERS,
     apply_exit_tier_codes,
     apply_exit_thresholds,

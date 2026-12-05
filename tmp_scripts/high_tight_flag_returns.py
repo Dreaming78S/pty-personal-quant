@@ -31,7 +31,7 @@
   （按基准价成交），日内未触及则买入失败、该样本不交易；
 - 实际买入价 = 基准价 × (1 + 滑点)。
 
-卖出规则（动态止盈，阈值来自 quant.engine.exit_tiers.DEFAULT_EXIT_TIERS，
+卖出规则（动态止盈，阈值来自 quant.research.exit_tiers.DEFAULT_EXIT_TIERS，
 可用 --exit-tiers / --open-exit 覆盖）：
 - 分档涨幅 = close(T+1) / 买入基准价 - 1（delta=0 时即原日内涨幅 close/open-1）；
 - 持有窗口为 T+2 .. T+N（N 默认 3，可用 --sell-n 调整）：
@@ -85,7 +85,7 @@ sys.path.insert(0, str(TMP_DIR))
 os.chdir(ROOT)
 
 from quant.data import db  # noqa: E402
-from quant.engine.exit_tiers import (  # noqa: E402
+from quant.research.exit_tiers import (  # noqa: E402
     DEFAULT_EXIT_TIERS,
     apply_exit_tier_codes,
     apply_exit_thresholds,
