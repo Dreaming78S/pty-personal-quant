@@ -9,12 +9,17 @@
    - "unlimited"：不做限制；
    - (5, -0.1, 0.1)：近 5 日涨幅在 [-10%, +10%]；
    - (5, 0.1, None)：近 5 日涨幅 >= +10%（None 表示该侧不设限）。
-4. T 日量比：volume(T) / volume(T-1) >= DEFAULT_VOLUME_RATIO_LOWER_BOUND
-   （默认 2.0，可用 --volume-ratio-lower-bound 调整；用 0 可关闭）。
+4. T 日量比：volume(T) / volume(T-1) ∈ DEFAULT_VOLUME_RATIO_RANGE
+   （默认见 DEFAULT_VOLUME_RATIO_RANGE，可用 --volume-ratio-range 调整；
+   0 表示该侧不设限）。
 5. T+1 买入低开：raw_open(T+1) / raw_close(T) - 1 ∈ DEFAULT_ENTRY_GAP
    （原始价口径，与软件显示价格一致；DEFAULT_ENTRY_GAP 支持多区间并集）
 6. 信号日最低价不破前一交易日收盘（后复权 low(T) >= close(T-1)），默认要求，
    可用 --no-require-low-support 关闭。
+7. 自定义剔除信号日：DEFAULT_EXCLUDE_SIGNAL_DAYS，在二次筛选之后执行，支持
+   - {"some_date": {"20241008"}}：剔除指定交易日；
+   - {"daily_single_max_limit": 5}：当日入选信号数 > 5 时，随机保留 5 条买入；
+   - "random_seed"：随机种子，默认 42，保证回测可复现。
 
 买入规则（--delta，单位百分点，默认 0）：
     a = open(T+1) / close(T) - 1             # 不复权高开比例，a<0 即低开
@@ -46,7 +51,8 @@
     uv run python tmp_scripts/limitup_shakeout_returns.py --exit-tiers "[[null,-0.05,-0.02],[-0.05,0,0.01],[0,0.05,0.02],[0.05,0.07,0.03],[0.07,null,0.04]]"
     uv run python tmp_scripts/limitup_shakeout_returns.py --delta 1.5 --report   # 开盘下方 1.5% 限价买入
     uv run python tmp_scripts/limitup_shakeout_returns.py --sell-n 3 --report  # 最多持有到 T+3
-    uv run python tmp_scripts/limitup_shakeout_returns.py --volume-ratio-lower-bound 1.5 --report
+    uv run python tmp_scripts/limitup_shakeout_returns.py --volume-ratio-range 1.5 --report
+    uv run python tmp_scripts/limitup_shakeout_returns.py --volume-ratio-range 1.5 5 --report
     uv run python tmp_scripts/limitup_shakeout_returns.py --no-require-low-support --report
 
 样本来自 hit_limit_up_shakeout（策略名 limit_up_shakeout）。若策略逻辑或参数有调整，先执行：
@@ -63,6 +69,7 @@ import argparse
 import json
 import os
 import sys
+import zlib
 from datetime import datetime
 from pathlib import Path
 
@@ -100,7 +107,24 @@ DEFAULT_CLOSE_CHG = (0.0, 0.11)
 #   (days, lo, hi)  → 近 days 日涨幅 ∈ [lo, hi]；lo/hi 为 None 表示该侧不设限
 # 例：(5, -0.1, 0.1) / (5, 0.1, None)
 DEFAULT_N_DAYS_RISE = "unlimited"
-DEFAULT_VOLUME_RATIO_LOWER_BOUND = 1.5
+# T 日量比区间：vol(T)/vol(T-1) ∈ [lower, upper]。
+# None 表示该侧不设限；CLI 用 0 表示该侧不设限。
+DEFAULT_VOLUME_RATIO_RANGE: tuple[float | None, float | None] = (1.6, 2)
+
+# 自定义剔除信号日（在二次筛选之后执行）：
+# - "some_date": 要剔除的交易日集合，支持 "YYYYMMDD" / "YYYY-MM-DD"；
+# - "daily_single_max_limit": 当日入选信号数 > 该值时，随机保留该数量的样本买入；
+#   0 / None 表示不启用；
+# - "random_seed": 随机种子，默认 42，保证同一份数据回测结果可复现。
+# 示例：
+#   {"some_date": {"20241008"}}
+#   {"daily_single_max_limit": 5}
+#   {"some_date": {"20241008"}, "daily_single_max_limit": 5, "random_seed": 42}
+DEFAULT_EXCLUDE_SIGNAL_DAYS: dict = {
+    "some_date": set(),
+    "daily_single_max_limit": 2,
+    "random_seed": 1997,
+}
 
 # T+1 买入低开区间，可表示多个闭区间的并集：
 #   ((-0.06, -0.01),)                       → 仅 [-6%, -1%]
@@ -117,7 +141,7 @@ DEFAULT_REQUIRE_LOW_SUPPORT = True
 DEFAULT_SELL_N = 3
 
 
-DEFAULT_GENERATE_REPORT = True
+DEFAULT_GENERATE_REPORT = False
 
 
 # 现金口径
@@ -379,6 +403,286 @@ def fmt_entry_gap_ranges(value) -> str:
     return " ∪ ".join(f"[{lo:.2%}, {hi:.2%}]" for lo, hi in ranges)
 
 
+def normalize_volume_ratio_range(
+    value,
+) -> tuple[float | None, float | None]:
+    """把量比区间规整为 (lower, upper)。
+
+    支持：
+    - None：不过滤 -> (None, None)；
+    - float/int：旧写法 -> (value, None)，值 <= 0 视为不设下限；
+    - (lower, upper) / [lower, upper]：闭区间，None 或 0 表示该侧不设限；
+    - CLI 的 1 个或 2 个数值：[lower] / [lower, upper]。
+    """
+    if value is None:
+        return (None, None)
+    if isinstance(value, bool):
+        raise ValueError(f"量比区间不能是布尔值：{value!r}")
+    if isinstance(value, (int, float)):
+        lower = float(value)
+        if not np.isfinite(lower):
+            raise ValueError(f"量比下限必须是有限数字：{value!r}")
+        if lower < 0:
+            raise ValueError(f"量比下限不能为负：{value!r}")
+        return (lower if lower > 0 else None, None)
+
+    items = list(value)
+    if len(items) not in (1, 2):
+        raise ValueError(f"量比区间需要 1 或 2 个数值：{value!r}")
+    if len(items) == 1:
+        items = [items[0], None]
+
+    bounds: list[float | None] = []
+    for item in items:
+        if item is None:
+            bounds.append(None)
+            continue
+        try:
+            number = float(item)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"量比区间边界必须是数字或 None：{value!r}") from exc
+        if not np.isfinite(number):
+            raise ValueError(f"量比区间边界必须是有限数字：{value!r}")
+        if number < 0:
+            raise ValueError(f"量比区间边界不能为负：{value!r}")
+        bounds.append(number if number > 0 else None)
+
+    lower, upper = bounds
+    if lower is not None and upper is not None and upper < lower:
+        raise ValueError(f"量比区间上限不能小于下限：{value!r}")
+    return (lower, upper)
+
+
+def fmt_volume_ratio_range(value) -> str:
+    """把量比区间格式化为 [1.5, +∞) / [1.5, 5] / (-∞, 5] / 不限。"""
+    lower, upper = normalize_volume_ratio_range(value)
+    if lower is None and upper is None:
+        return "不限"
+    if lower is None:
+        return f"(-∞, {upper:g}]"
+    if upper is None:
+        return f"[{lower:g}, +∞)"
+    return f"[{lower:g}, {upper:g}]"
+
+
+def volume_ratio_in_range(volume_ratio: pd.Series, value) -> pd.Series:
+    """按量比闭区间生成布尔 mask；None 表示该侧不设限。"""
+    lower, upper = normalize_volume_ratio_range(value)
+    mask = pd.Series(True, index=volume_ratio.index)
+    if lower is not None:
+        mask &= volume_ratio.ge(lower - GAP_EPS)
+    if upper is not None:
+        mask &= volume_ratio.le(upper + GAP_EPS)
+    return mask
+
+
+def normalize_signal_date(value) -> str:
+    """把单个信号日规整为 YYYYMMDD，支持 YYYYMMDD / YYYY-MM-DD。"""
+    text = str(value).strip()
+    if not text:
+        raise ValueError("剔除信号日不能为空")
+    try:
+        return pd.Timestamp(text).strftime("%Y%m%d")
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"剔除信号日格式无效：{value!r}") from exc
+
+
+def normalize_signal_day_exclusions(rules) -> dict:
+    """规整剔除信号日配置。
+
+    支持：
+    - None / {}：不剔除；
+    - {"some_date": {"20241008"}}：剔除指定交易日；
+    - {"daily_single_max_limit": 5}：当日信号数 > 5 时剔除该日；
+    - 两个键可同时使用。
+    """
+    if rules is None:
+        return {
+            "some_date": set(),
+            "daily_single_max_limit": None,
+            "random_seed": 42,
+        }
+    if not isinstance(rules, dict):
+        raise ValueError(f"剔除信号日配置必须是 dict：{rules!r}")
+    unknown = set(rules) - {"some_date", "daily_single_max_limit", "random_seed"}
+    if unknown:
+        raise ValueError(f"剔除信号日配置包含未知键：{sorted(unknown)}")
+
+    raw_dates = rules.get("some_date", set())
+    if raw_dates is None:
+        raw_dates = set()
+    if isinstance(raw_dates, str):
+        raw_dates = {raw_dates}
+    if not isinstance(raw_dates, (set, frozenset, list, tuple)):
+        raise ValueError(f"some_date 必须是日期集合：{raw_dates!r}")
+    try:
+        dates = {normalize_signal_date(value) for value in raw_dates}
+    except TypeError as exc:
+        raise ValueError(f"some_date 必须是日期集合：{raw_dates!r}") from exc
+
+    raw_limit = rules.get("daily_single_max_limit")
+    if raw_limit is None or raw_limit == 0:
+        limit = None
+    else:
+        if isinstance(raw_limit, bool):
+            raise ValueError(f"daily_single_max_limit 必须是正整数：{raw_limit!r}")
+        if isinstance(raw_limit, float) and not raw_limit.is_integer():
+            raise ValueError(f"daily_single_max_limit 必须是整数：{raw_limit!r}")
+        try:
+            limit = int(raw_limit)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"daily_single_max_limit 必须是正整数：{raw_limit!r}"
+            ) from exc
+        if limit < 0:
+            raise ValueError(f"daily_single_max_limit 不能为负：{raw_limit!r}")
+
+    raw_seed = rules.get("random_seed", 42)
+    if raw_seed is None:
+        seed = 42
+    else:
+        if isinstance(raw_seed, bool):
+            raise ValueError(f"random_seed 必须是整数：{raw_seed!r}")
+        if isinstance(raw_seed, float) and not raw_seed.is_integer():
+            raise ValueError(f"random_seed 必须是整数：{raw_seed!r}")
+        try:
+            seed = int(raw_seed)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"random_seed 必须是整数：{raw_seed!r}") from exc
+        if seed < 0:
+            raise ValueError(f"random_seed 不能为负：{raw_seed!r}")
+
+    return {
+        "some_date": dates,
+        "daily_single_max_limit": limit,
+        "random_seed": seed,
+    }
+
+
+def fmt_signal_day_exclusions(rules) -> str:
+    """格式化剔除信号日配置。"""
+    cfg = normalize_signal_day_exclusions(rules)
+    parts: list[str] = []
+    if cfg["some_date"]:
+        parts.append("日期=" + ",".join(sorted(cfg["some_date"])))
+    if cfg["daily_single_max_limit"] is not None:
+        parts.append(
+            f"当日入选信号数 > {cfg['daily_single_max_limit']} 时随机保留 "
+            f"{cfg['daily_single_max_limit']} 条（seed={cfg['random_seed']}）"
+        )
+    return "；".join(parts) if parts else "无"
+
+
+def apply_signal_day_exclusions_to_samples(
+    samples: pd.DataFrame, rules
+) -> tuple[pd.DataFrame, dict]:
+    """在二次筛选之后处理信号日规则。
+
+    - some_date：指定日期整日剔除；
+    - daily_single_max_limit：当日入选信号数 > N 时，随机保留 N 条买入；
+    - random_seed：随机种子，保证同一份数据回测可复现。
+
+    只统计 samples["included"] 为 True 的样本：这些样本已经通过
+    DEFAULT_GAP / CLOSE_CHG / N_DAYS_RISE / 量比区间 / ENTRY_GAP /
+    DELTA / require_low_support 等全部筛选。
+    """
+    cfg = normalize_signal_day_exclusions(rules)
+    if samples.empty:
+        return samples.copy(), {
+            "rules": cfg,
+            "excluded_dates": [],
+            "excluded_by_date": [],
+            "excluded_by_limit": [],
+            "dropped_signals": 0,
+            "capped_signals": 0,
+            "kept_on_capped_dates": 0,
+            "affected_rows": 0,
+            "pre_exclusion_included": 0,
+            "post_exclusion_included": 0,
+            "requested_dates_not_found": sorted(cfg["some_date"]),
+            "requested_dates_no_included": sorted(cfg["some_date"]),
+        }
+    if "included" not in samples.columns:
+        raise ValueError("samples 缺少 included 列，无法按二次筛选结果处理信号日")
+    date_col = (
+        "hit_date"
+        if "hit_date" in samples.columns
+        else "trade_date"
+        if "trade_date" in samples.columns
+        else None
+    )
+    if date_col is None:
+        raise ValueError("samples 缺少 hit_date/trade_date 列，无法处理信号日")
+
+    out = samples.copy()
+    out[date_col] = (
+        out[date_col].astype(str).str.strip().str.replace("-", "", regex=False)
+    )
+    out["included"] = out["included"].astype(bool)
+    if "exclusion_reason" not in out.columns:
+        out["exclusion_reason"] = ""
+    pre_included = out["included"].copy()
+    counts = out.loc[pre_included, date_col].value_counts()
+    all_dates = set(out[date_col])
+
+    dropped = pd.Series(False, index=out.index)
+    excluded_by_date = set(cfg["some_date"]) & all_dates
+    for date in sorted(excluded_by_date):
+        mask = pre_included & (out[date_col] == date)
+        dropped |= mask
+        out.loc[mask, "exclusion_reason"] = "剔除信号日：指定日期"
+
+    capped_dates: list[str] = []
+    capped_signals = 0
+    kept_on_capped = 0
+    limit = cfg["daily_single_max_limit"]
+    if limit is not None:
+        for date, count in counts.sort_index().items():
+            if date in excluded_by_date or count <= limit:
+                continue
+            capped_dates.append(str(date))
+            idx = out.index[pre_included & (out[date_col] == date)]
+            if "ts_code" in out.columns:
+                idx = out.loc[idx].sort_values("ts_code").index
+            capped_signals += len(idx)
+            seed = (cfg["random_seed"] + zlib.crc32(str(date).encode("utf-8"))) % (
+                2**32
+            )
+            rng = np.random.default_rng(seed)
+            keep = set(rng.choice(idx.to_numpy(), size=limit, replace=False).tolist())
+            kept_on_capped += len(keep)
+            for i in idx:
+                if i in keep:
+                    continue
+                dropped.at[i] = True
+                out.at[i, "exclusion_reason"] = (
+                    f"信号日随机保留：当日入选信号数 {count} > {limit}，"
+                    f"随机保留 {limit} 条"
+                )
+
+    out["dropped_by_signal_day_rule"] = dropped
+    out["included"] = pre_included & ~dropped
+    excluded_dates = sorted(excluded_by_date | set(capped_dates))
+    affected_rows = int(out[date_col].isin(excluded_dates).sum())
+    stats = {
+        "rules": cfg,
+        "excluded_dates": excluded_dates,
+        "excluded_by_date": sorted(excluded_by_date),
+        "excluded_by_limit": sorted(capped_dates),
+        "dropped_signals": int(dropped.sum()),
+        "capped_signals": int(capped_signals),
+        "kept_on_capped_dates": int(kept_on_capped),
+        "affected_rows": affected_rows,
+        "pre_exclusion_included": int(pre_included.sum()),
+        "post_exclusion_included": int(out["included"].sum()),
+        "requested_dates_not_found": sorted(set(cfg["some_date"]) - all_dates),
+        "requested_dates_no_included": sorted(
+            (set(cfg["some_date"]) & all_dates) - set(counts.index)
+        ),
+    }
+    return out, stats
+
+
 def parse_args(
     argv: list[str] | None = None, description: str | None = None
 ) -> argparse.Namespace:
@@ -425,13 +729,15 @@ def parse_args(
         ),
     )
     parser.add_argument(
-        "--volume-ratio-lower-bound",
+        "--volume-ratio-range",
+        nargs="+",
         type=float,
-        default=DEFAULT_VOLUME_RATIO_LOWER_BOUND,
+        default=None,
         metavar="RATIO",
         help=(
-            "T 日量比下限：volume(T)/volume(T-1) >= RATIO，"
-            f"默认 {DEFAULT_VOLUME_RATIO_LOWER_BOUND:g}；填 0 表示关闭该条件"
+            "T 日量比区间：volume(T)/volume(T-1) ∈ [MIN, MAX]。"
+            "可只给 MIN（不设上限）；MIN=0 表示不设下限，MAX=0 表示不设上限。"
+            f"默认 {fmt_volume_ratio_range(DEFAULT_VOLUME_RATIO_RANGE)}。"
         ),
     )
     parser.add_argument(
@@ -566,6 +872,15 @@ def parse_args(
     )
     args = parser.parse_args(argv)
     args.n_days_rise = _resolve_cli_n_days_rise(args.n_days_rise)
+    raw_volume_ratio_range = (
+        args.volume_ratio_range
+        if args.volume_ratio_range is not None
+        else DEFAULT_VOLUME_RATIO_RANGE
+    )
+    try:
+        args.volume_ratio_range = normalize_volume_ratio_range(raw_volume_ratio_range)
+    except ValueError as exc:
+        parser.error(str(exc))
     try:
         args.entry_gap = normalize_entry_gap_ranges(
             args.entry_gap if args.entry_gap is not None else DEFAULT_ENTRY_GAP
@@ -960,7 +1275,7 @@ def build_samples(
     require_low_support: bool = False,
     compute_reasons: bool = True,
     sell_n: int = DEFAULT_SELL_N,
-    volume_ratio_lower_bound: float | None = None,
+    volume_ratio_range: tuple[float | None, float | None] | None = None,
 ) -> pd.DataFrame:
     """构建筛选样本框架（理论口径与现金口径共用）。
 
@@ -978,8 +1293,8 @@ def build_samples(
     sell_n 为最长持有到 T+N（默认 2）：T+2 起逐日检查，开盘高于目标价按开盘价
     卖出、盘中最高价触及目标价按目标价卖出；一直未触发则 T+N 收盘卖出。
 
-    volume_ratio_lower_bound 为 T 日量比下限：vol(T)/vol(T-1) >= 下限才纳入；
-    None 表示不启用（其他复用本函数的脚本保持原行为）。
+    volume_ratio_range 为 T 日量比闭区间 (lower, upper)：vol(T)/vol(T-1) 在区间内才纳入；
+    None 或 (None, None) 表示不启用。
 
     compute_reasons=False 时跳过逐行排除原因（网格搜索用不到，可省数秒）。
     """
@@ -1360,15 +1675,9 @@ def build_samples(
             "entry_gap"
         ].le(entry_hi + GAP_EPS)
     samples["passed_entry_gap"] = passed_entry_gap
-    volume_ratio_enabled = (
-        volume_ratio_lower_bound is not None and float(volume_ratio_lower_bound) > 0
+    samples["passed_volume_ratio"] = volume_ratio_in_range(
+        samples["volume_ratio"], volume_ratio_range
     )
-    if volume_ratio_enabled:
-        samples["passed_volume_ratio"] = samples["volume_ratio"].ge(
-            float(volume_ratio_lower_bound) - GAP_EPS
-        )
-    else:
-        samples["passed_volume_ratio"] = True
     # 可选条件：信号日最低价（后复权）不低于前一交易日收盘价（后复权）。
     samples["passed_low_support"] = samples["t_adj_low"].ge(samples["prev_adj_close"])
     included_mask = (
@@ -1426,7 +1735,7 @@ def build_samples(
     if compute_reasons:
         samples["exclusion_reason"] = samples.apply(
             lambda row: _exclusion_reason(
-                row, rise_cfg, require_low_support, volume_ratio_lower_bound
+                row, rise_cfg, require_low_support, volume_ratio_range
             ),
             axis=1,
         )
@@ -1439,7 +1748,7 @@ def _exclusion_reason(
     row: pd.Series,
     rise_cfg,
     require_low_support: bool = False,
-    volume_ratio_lower_bound: float | None = None,
+    volume_ratio_range: tuple[float | None, float | None] | None = None,
 ) -> str:
     if bool(row["included"]):
         return ""
@@ -1454,11 +1763,17 @@ def _exclusion_reason(
         reasons.append("缺少T日收盘价或交易所昨收")
     elif not bool(row["passed_close"]):
         reasons.append("T日收盘涨跌幅不在区间")
-    if volume_ratio_lower_bound is not None and float(volume_ratio_lower_bound) > 0:
+    vol_lower, vol_upper = normalize_volume_ratio_range(volume_ratio_range)
+    if vol_lower is not None or vol_upper is not None:
         if pd.isna(row["volume_ratio"]):
             reasons.append("缺少T日或T-1成交量，无法计算量比")
         elif not bool(row["passed_volume_ratio"]):
-            reasons.append(f"T日量比低于 {volume_ratio_lower_bound:g}")
+            if vol_lower is not None and row["volume_ratio"] < vol_lower - GAP_EPS:
+                reasons.append(f"T日量比低于 {vol_lower:g}")
+            elif vol_upper is not None and row["volume_ratio"] > vol_upper + GAP_EPS:
+                reasons.append(f"T日量比高于 {vol_upper:g}")
+            else:
+                reasons.append("T日量比不在区间")
     if require_low_support and not bool(row["passed_low_support"]):
         reasons.append("T日最低价低于前一交易日收盘价")
     if rise_cfg is not None:
@@ -2372,6 +2687,7 @@ def build_cash_report(
     end: str,
     title: str = "# limit_up_shakeout 二次筛选样本现金收益",
     hit_table: str = "hit_limit_up_shakeout",
+    exclusion_stats: dict | None = None,
 ) -> str:
     realized = trades[trades["exit_status"] == "已卖出"].copy()
     delayed = trades[trades["delay_days"] > 0].copy()
@@ -2501,14 +2817,26 @@ def build_cash_report(
         f"- 生成时间：{generated_at}",
         f"- 命中表：`{hit_table}`",
         f"- 统计区间：`{start}` ~ `{end}`",
+        f"- 信号日规则：`{fmt_signal_day_exclusions(exclusion_stats['rules'] if exclusion_stats else None)}`"
+        "（按二次筛选后的入选信号统计）",
+        "- 信号日规则结果："
+        + (
+            f"{len(exclusion_stats['excluded_dates'])} 天受影响 / 剔除 "
+            f"{exclusion_stats['dropped_signals']:,} 条；"
+            f"二次筛选后 {exclusion_stats['pre_exclusion_included']:,} 条 -> "
+            f"最终 {exclusion_stats['post_exclusion_included']:,} 条"
+            if exclusion_stats and exclusion_stats["excluded_dates"]
+            else (
+                f"0 天 / 0 条；二次筛选后 "
+                f"{exclusion_stats['pre_exclusion_included']:,} 条"
+                if exclusion_stats
+                else "0 天 / 0 条"
+            )
+        ),
         f"- T 日高开区间：`{fmt_range(args.gap)}`",
         f"- T 日收盘涨跌幅区间：`{fmt_range(args.close_chg)}`",
-        "- T 日量比下限："
-        + (
-            f"`>= {args.volume_ratio_lower_bound:g}`（T 成交量/T-1 成交量）"
-            if args.volume_ratio_lower_bound > 0
-            else "`不限`（0 = 关闭）"
-        ),
+        f"- T 日量比区间：`{fmt_volume_ratio_range(args.volume_ratio_range)}`"
+        "（T 成交量/T-1 成交量）",
         f"- 涨幅条件：{fmt_n_days_rise(args.n_days_rise)}",
         f"- T+1 买入低开区间（原始价，相对 T 日收盘）：`{fmt_entry_gap_ranges(args.entry_gap)}`",
         f"- 买入 delta：`{args.delta:g}%`（0 = 开盘价买入）",
@@ -2709,11 +3037,10 @@ def main(
         raise SystemExit("--delta 必须 >= 0（百分点；0 = 开盘价买入）")
     if args.sell_n < 2:
         raise SystemExit("--sell-n 必须 >= 2（T+1 买入，最早 T+2 卖出）")
-    if (
-        not np.isfinite(args.volume_ratio_lower_bound)
-        or args.volume_ratio_lower_bound < 0
-    ):
-        raise SystemExit("--volume-ratio-lower-bound 必须 >= 0（填 0 表示关闭）")
+    try:
+        args.volume_ratio_range = normalize_volume_ratio_range(args.volume_ratio_range)
+    except ValueError as exc:
+        raise SystemExit(f"--volume-ratio-range 无效：{exc}") from exc
     for name, rng in (
         ("--gap", args.gap),
         ("--close-chg", args.close_chg),
@@ -2734,12 +3061,14 @@ def main(
     print(f"  命中策略：{strategy}")
     print(f"  T日高开：{fmt_range(args.gap)}（闭区间）")
     print(f"  T日收盘涨跌幅：{fmt_range(args.close_chg)}（闭区间）")
-    volume_ratio_text = (
-        f">= {args.volume_ratio_lower_bound:g}"
-        if args.volume_ratio_lower_bound > 0
-        else "不限（0 = 关闭）"
+    print(
+        "  T日量比（T成交量/T-1成交量）："
+        f"{fmt_volume_ratio_range(args.volume_ratio_range)}"
     )
-    print(f"  T日量比（T成交量/T-1成交量）：{volume_ratio_text}")
+    print(
+        "  信号日规则（二次筛选后）："
+        f"{fmt_signal_day_exclusions(DEFAULT_EXCLUDE_SIGNAL_DAYS)}"
+    )
     print(f"  涨幅条件：{fmt_n_days_rise(args.n_days_rise)}")
     print(
         f"  T+1买入低开（原始价，相对T日收盘）："
@@ -2797,8 +3126,21 @@ def main(
         delta_pct=args.delta,
         require_low_support=args.require_low_support,
         sell_n=args.sell_n,
-        volume_ratio_lower_bound=args.volume_ratio_lower_bound,
+        volume_ratio_range=args.volume_ratio_range,
     )
+    try:
+        samples, exclusion_stats = apply_signal_day_exclusions_to_samples(
+            samples, DEFAULT_EXCLUDE_SIGNAL_DAYS
+        )
+    except ValueError as exc:
+        raise SystemExit(f"剔除信号日配置无效：{exc}") from exc
+    print(f"二次筛选后：{exclusion_stats['pre_exclusion_included']:,} 条")
+    if exclusion_stats["excluded_dates"]:
+        print(
+            f"信号日规则：{len(exclusion_stats['excluded_dates'])} 天受影响 / "
+            f"剔除 {exclusion_stats['dropped_signals']:,} 条；"
+            f"剩余 {exclusion_stats['post_exclusion_included']:,} 条"
+        )
     included = samples[samples["included"]].copy()
     if included.empty:
         raise SystemExit("筛选后没有可计算收益的样本")
@@ -2822,6 +3164,7 @@ def main(
     )
     if args.require_low_support:
         filters_mask &= samples["passed_low_support"]
+    filters_mask &= ~samples["dropped_by_signal_day_rule"]
     not_filled_n = int((filters_mask & ~samples["buy_filled"]).sum())
 
     print(f"最终纳入：{len(included):,} 条 / 命中 {len(samples):,} 条")
@@ -2882,7 +3225,37 @@ def main(
             "end": end,
             "gap_range": list(args.gap),
             "close_chg_range": list(args.close_chg),
-            "volume_ratio_lower_bound": args.volume_ratio_lower_bound,
+            "volume_ratio_range": list(args.volume_ratio_range),
+            "exclude_signal_days": (
+                {
+                    "rules": {
+                        "some_date": sorted(exclusion_stats["rules"]["some_date"]),
+                        "daily_single_max_limit": exclusion_stats["rules"][
+                            "daily_single_max_limit"
+                        ],
+                        "random_seed": exclusion_stats["rules"]["random_seed"],
+                    },
+                    "excluded_dates": exclusion_stats["excluded_dates"],
+                    "excluded_by_date": exclusion_stats["excluded_by_date"],
+                    "excluded_by_limit": exclusion_stats["excluded_by_limit"],
+                    "dropped_signals": exclusion_stats["dropped_signals"],
+                    "capped_signals": exclusion_stats["capped_signals"],
+                    "kept_on_capped_dates": exclusion_stats["kept_on_capped_dates"],
+                    "affected_rows": exclusion_stats["affected_rows"],
+                    "pre_exclusion_included": exclusion_stats["pre_exclusion_included"],
+                    "post_exclusion_included": exclusion_stats[
+                        "post_exclusion_included"
+                    ],
+                    "requested_dates_not_found": exclusion_stats[
+                        "requested_dates_not_found"
+                    ],
+                    "requested_dates_no_included": exclusion_stats[
+                        "requested_dates_no_included"
+                    ],
+                }
+                if exclusion_stats
+                else None
+            ),
             "n_days_rise": args.n_days_rise,
             "entry_gap_range": (
                 list(args.entry_gap[0]) if len(args.entry_gap) == 1 else None
@@ -2894,6 +3267,9 @@ def main(
             "exit_tiers": tiers_to_jsonable(exit_tiers),
             "exit_tiers_source": tiers_source,
             "hit_samples": len(samples),
+            "pre_exclusion_included": (
+                exclusion_stats["pre_exclusion_included"] if exclusion_stats else 0
+            ),
             "included_samples": len(included),
             "buy_filled_samples": int(samples["buy_filled"].sum()),
             "buy_not_filled_samples": not_filled_n,
@@ -2932,6 +3308,7 @@ def main(
             end,
             title=f"# {display_name}现金收益",
             hit_table=hit_table,
+            exclusion_stats=exclusion_stats,
         )
         (run_dir / "report.md").write_text(report, encoding="utf-8")
 

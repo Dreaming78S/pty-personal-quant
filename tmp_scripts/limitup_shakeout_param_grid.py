@@ -198,7 +198,7 @@ def build_base(start: str, end: str) -> tuple[pd.DataFrame, list[str]]:
         require_low_support=False,
         compute_reasons=False,
         sell_n=max(SELL_NS),
-        volume_ratio_lower_bound=None,
+        volume_ratio_range=None,
     )
     base["year"] = base["hit_date"].str[:4].astype(int)
     month = base["hit_date"].str[4:6].astype(int)
