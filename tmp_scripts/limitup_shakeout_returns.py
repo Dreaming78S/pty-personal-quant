@@ -9,9 +9,11 @@
    - "unlimited"：不做限制；
    - (5, -0.1, 0.1)：近 5 日涨幅在 [-10%, +10%]；
    - (5, 0.1, None)：近 5 日涨幅 >= +10%（None 表示该侧不设限）。
-4. T+1 买入低开：raw_open(T+1) / raw_close(T) - 1 ∈ DEFAULT_ENTRY_GAP
+4. T 日量比：volume(T) / volume(T-1) >= DEFAULT_VOLUME_RATIO_LOWER_BOUND
+   （默认 2.0，可用 --volume-ratio-lower-bound 调整；用 0 可关闭）。
+5. T+1 买入低开：raw_open(T+1) / raw_close(T) - 1 ∈ DEFAULT_ENTRY_GAP
    （原始价口径，与软件显示价格一致；DEFAULT_ENTRY_GAP 支持多区间并集）
-5. 信号日最低价不破前一交易日收盘（后复权 low(T) >= close(T-1)），默认要求，
+6. 信号日最低价不破前一交易日收盘（后复权 low(T) >= close(T-1)），默认要求，
    可用 --no-require-low-support 关闭。
 
 买入规则（--delta，单位百分点，默认 0）：
@@ -44,6 +46,7 @@
     uv run python tmp_scripts/limitup_shakeout_returns.py --exit-tiers "[[null,-0.05,-0.02],[-0.05,0,0.01],[0,0.05,0.02],[0.05,0.07,0.03],[0.07,null,0.04]]"
     uv run python tmp_scripts/limitup_shakeout_returns.py --delta 1.5 --report   # 开盘下方 1.5% 限价买入
     uv run python tmp_scripts/limitup_shakeout_returns.py --sell-n 3 --report  # 最多持有到 T+3
+    uv run python tmp_scripts/limitup_shakeout_returns.py --volume-ratio-lower-bound 1.5 --report
     uv run python tmp_scripts/limitup_shakeout_returns.py --no-require-low-support --report
 
 样本来自 hit_limit_up_shakeout（策略名 limit_up_shakeout）。若策略逻辑或参数有调整，先执行：
@@ -86,7 +89,7 @@ from quant.research.exit_tiers import (  # noqa: E402
 
 # ==============================================================================
 # 统一默认参数
-DEFAULT_START = "20261101"
+DEFAULT_START = "20180101"
 DEFAULT_END = "latest"
 
 DEFAULT_GAP = (0.00, 0.11)
@@ -97,12 +100,13 @@ DEFAULT_CLOSE_CHG = (0.0, 0.11)
 #   (days, lo, hi)  → 近 days 日涨幅 ∈ [lo, hi]；lo/hi 为 None 表示该侧不设限
 # 例：(5, -0.1, 0.1) / (5, 0.1, None)
 DEFAULT_N_DAYS_RISE = "unlimited"
+DEFAULT_VOLUME_RATIO_LOWER_BOUND = 1.5
 
 # T+1 买入低开区间，可表示多个闭区间的并集：
 #   ((-0.06, -0.01),)                       → 仅 [-6%, -1%]
 #   ((-0.06, -0.01), (-0.09, -0.08))        → [-6%, -1%] ∪ [-9%, -8%]
 # CLI 也可直接写：--entry-gap -0.06 -0.01 -0.09 -0.08
-DEFAULT_ENTRY_GAP: tuple[tuple[float, float], ...] = ((-0.04, -0.01),)
+DEFAULT_ENTRY_GAP: tuple[tuple[float, float], ...] = ((-0.042, -0.008),)
 
 # T+1 限价买入下探深度 delta（百分点）：0 = 开盘价买入
 DEFAULT_DELTA = 0
@@ -113,7 +117,7 @@ DEFAULT_REQUIRE_LOW_SUPPORT = True
 DEFAULT_SELL_N = 3
 
 
-DEFAULT_GENERATE_REPORT = False
+DEFAULT_GENERATE_REPORT = True
 
 
 # 现金口径
@@ -167,7 +171,8 @@ TRADE_CN = {
     "error": "备注",
 }
 
-# cash_trades.csv 的分析字段（来自 build_samples 的样本上下文，不进 calc_trades）
+# cash_trades.csv 的分析字段（来自 build_samples 的样本上下文，不进 calc_trades）。
+# volume_ratio 按用户要求保留英文列名，在 CASH_TRADES_CN 中单独固定。
 CONTEXT_CN = {
     "industry": "公司所属行业",
     # T 日盘后（选股时可知）
@@ -199,6 +204,8 @@ CASH_TRADES_CN = {
     if key not in CASH_TRADES_EXCLUDED_COLUMNS
 }
 CASH_TRADES_CN["t1_intraday_ret"] = "买入日毛收益率"
+# 量比列按用户要求保留英文字段名 volume_ratio。
+CASH_TRADES_CN["volume_ratio"] = "volume_ratio"
 
 # 列顺序：基本信息 → 日期 → T 日盘后 → T+1 开盘/买入 → T+1 收盘 → 止盈/卖出 → 卖出后路径 → 现金结果
 # 同一阶段内按“先价格/涨幅，后执行结果”排列，避免把买入价和卖出价混在一起。
@@ -215,6 +222,7 @@ CASH_TRADES_COLUMN_ORDER = [
     "exit_offset",
     # T 日盘后（选股时可知）
     "t_circ_mv_yi",
+    "volume_ratio",
     "amount_ratio_t_prev",
     "t_open_vs_prev_close_adj",
     "t_close_vs_prev_close_adj",
@@ -414,6 +422,16 @@ def parse_args(
             '近 N 日涨幅条件："unlimited" 表示不限；或 "N MIN MAX" 表示'
             "近 N 日涨幅 ∈ [MIN, MAX]（小数，MIN/MAX 可写 none 表示该侧不设限）。"
             f"默认 {DEFAULT_N_DAYS_RISE}"
+        ),
+    )
+    parser.add_argument(
+        "--volume-ratio-lower-bound",
+        type=float,
+        default=DEFAULT_VOLUME_RATIO_LOWER_BOUND,
+        metavar="RATIO",
+        help=(
+            "T 日量比下限：volume(T)/volume(T-1) >= RATIO，"
+            f"默认 {DEFAULT_VOLUME_RATIO_LOWER_BOUND:g}；填 0 表示关闭该条件"
         ),
     )
     parser.add_argument(
@@ -790,7 +808,7 @@ def load_prices(codes: list[str], min_date: str, max_date: str) -> pd.DataFrame:
             db.read_df(
                 f"""
                 SELECT d.ts_code, d.trade_date, d.open, d.high, d.low, d.close,
-                       d.pre_close, d.amount, a.adj_factor, l.down_limit,
+                       d.pre_close, d.vol, d.amount, a.adj_factor, l.down_limit,
                        b.circ_mv
                 FROM daily d
                 LEFT JOIN adj_factor a
@@ -835,7 +853,7 @@ def load_prices_by_keys(keys, chunk_size: int = PRICE_KEY_CHUNK) -> pd.DataFrame
             db.read_df(
                 f"""
                 SELECT d.ts_code, d.trade_date, d.open, d.high, d.low, d.close,
-                       d.pre_close, d.amount, a.adj_factor, l.down_limit,
+                       d.pre_close, d.vol, d.amount, a.adj_factor, l.down_limit,
                        b.circ_mv
                 FROM daily d
                 LEFT JOIN adj_factor a
@@ -862,6 +880,7 @@ def _finalize_prices(prices: pd.DataFrame) -> pd.DataFrame:
         "low",
         "close",
         "pre_close",
+        "vol",
         "amount",
         "adj_factor",
         "down_limit",
@@ -941,6 +960,7 @@ def build_samples(
     require_low_support: bool = False,
     compute_reasons: bool = True,
     sell_n: int = DEFAULT_SELL_N,
+    volume_ratio_lower_bound: float | None = None,
 ) -> pd.DataFrame:
     """构建筛选样本框架（理论口径与现金口径共用）。
 
@@ -958,6 +978,9 @@ def build_samples(
     sell_n 为最长持有到 T+N（默认 2）：T+2 起逐日检查，开盘高于目标价按开盘价
     卖出、盘中最高价触及目标价按目标价卖出；一直未触发则 T+N 收盘卖出。
 
+    volume_ratio_lower_bound 为 T 日量比下限：vol(T)/vol(T-1) >= 下限才纳入；
+    None 表示不启用（其他复用本函数的脚本保持原行为）。
+
     compute_reasons=False 时跳过逐行排除原因（网格搜索用不到，可省数秒）。
     """
     entry_gap_ranges = normalize_entry_gap_ranges(entry_gap_ranges)
@@ -969,7 +992,9 @@ def build_samples(
         {
             "open": "t_open_raw",
             "close": "t_close_raw",
+            "low": "t_low_raw",
             "pre_close": "t_pre_close_raw",
+            "vol": "t_vol",
             "amount": "t_amount",
             "circ_mv": "t_circ_mv",
             "adj_open": "t_adj_open",
@@ -983,6 +1008,7 @@ def build_samples(
         "prev_date",
         {
             "close": "prev_close_raw",
+            "vol": "prev_vol",
             "amount": "prev_amount",
             "adj_close": "prev_adj_close",
         },
@@ -1091,6 +1117,7 @@ def build_samples(
     samples["t_low_vs_prev_close_adj"] = (
         samples["t_adj_low"] - samples["prev_adj_close"]
     ) / samples["prev_adj_close"]
+    samples["volume_ratio"] = samples["t_vol"] / samples["prev_vol"]
     samples["amount_ratio_t_prev"] = samples["t_amount"] / samples["prev_amount"]
     samples["amount_ratio_t1_t"] = samples["t1_amount"] / samples["t_amount"]
 
@@ -1288,6 +1315,7 @@ def build_samples(
         "t_open_vs_prev_close_adj",
         "t_close_vs_prev_close_adj",
         "t_low_vs_prev_close_adj",
+        "volume_ratio",
         "amount_ratio_t_prev",
         "amount_ratio_t1_t",
     ]
@@ -1332,6 +1360,15 @@ def build_samples(
             "entry_gap"
         ].le(entry_hi + GAP_EPS)
     samples["passed_entry_gap"] = passed_entry_gap
+    volume_ratio_enabled = (
+        volume_ratio_lower_bound is not None and float(volume_ratio_lower_bound) > 0
+    )
+    if volume_ratio_enabled:
+        samples["passed_volume_ratio"] = samples["volume_ratio"].ge(
+            float(volume_ratio_lower_bound) - GAP_EPS
+        )
+    else:
+        samples["passed_volume_ratio"] = True
     # 可选条件：信号日最低价（后复权）不低于前一交易日收盘价（后复权）。
     samples["passed_low_support"] = samples["t_adj_low"].ge(samples["prev_adj_close"])
     included_mask = (
@@ -1339,6 +1376,7 @@ def build_samples(
         & samples["passed_close"]
         & samples["passed_rise"]
         & samples["passed_entry_gap"]
+        & samples["passed_volume_ratio"]
     )
     if require_low_support:
         included_mask &= samples["passed_low_support"]
@@ -1387,7 +1425,9 @@ def build_samples(
     samples["gap_bucket"] = samples["gap_open"].map(gap_bucket)
     if compute_reasons:
         samples["exclusion_reason"] = samples.apply(
-            lambda row: _exclusion_reason(row, rise_cfg, require_low_support),
+            lambda row: _exclusion_reason(
+                row, rise_cfg, require_low_support, volume_ratio_lower_bound
+            ),
             axis=1,
         )
     else:
@@ -1399,6 +1439,7 @@ def _exclusion_reason(
     row: pd.Series,
     rise_cfg,
     require_low_support: bool = False,
+    volume_ratio_lower_bound: float | None = None,
 ) -> str:
     if bool(row["included"]):
         return ""
@@ -1413,6 +1454,11 @@ def _exclusion_reason(
         reasons.append("缺少T日收盘价或交易所昨收")
     elif not bool(row["passed_close"]):
         reasons.append("T日收盘涨跌幅不在区间")
+    if volume_ratio_lower_bound is not None and float(volume_ratio_lower_bound) > 0:
+        if pd.isna(row["volume_ratio"]):
+            reasons.append("缺少T日或T-1成交量，无法计算量比")
+        elif not bool(row["passed_volume_ratio"]):
+            reasons.append(f"T日量比低于 {volume_ratio_lower_bound:g}")
     if require_low_support and not bool(row["passed_low_support"]):
         reasons.append("T日最低价低于前一交易日收盘价")
     if rise_cfg is not None:
@@ -2212,10 +2258,11 @@ def fmt_money(value: float | None) -> str:
     return f"{value:,.2f}"
 
 
-def fmt_pct(value: float | None, signed: bool = True) -> str:
+def fmt_pct(value: float | None, signed: bool = True, digits: int = 2) -> str:
     if value is None or pd.isna(value):
         return "-"
-    return f"{value * 100:+.2f}%" if signed else f"{value * 100:.2f}%"
+    pattern = f"{{:+.{digits}f}}%" if signed else f"{{:.{digits}f}}%"
+    return pattern.format(value * 100)
 
 
 def build_export_context(included: pd.DataFrame) -> pd.DataFrame:
@@ -2225,13 +2272,18 @@ def build_export_context(included: pd.DataFrame) -> pd.DataFrame:
         if "industry" in included.columns
         else pd.Series("", index=included.index, dtype="object")
     )
-    # 刺破百分比：未刺破固定为 0；刺破时按前一日“实体涨幅”归一化：
-    # (close(T-1) - low(T)) / (close(T-1) - close(T-2))（后复权）。
-    # 分母为 0 时无定义，输出空值（CSV 中显示为 "-"）。
-    pierced = included["t_adj_low"].lt(included["prev_adj_close"])
-    valid_low = included["t_adj_low"].notna() & included["prev_adj_close"].notna()
-    prev_body = included["prev_adj_close"] - included["prev2_adj_close"]
-    pierce_pct = (included["prev_adj_close"] - included["t_adj_low"]) / prev_body
+    # 刺破百分比：与 hit_limit_up_shakeout.low_break_pre_close_pct 同口径：
+    # max(0, (raw_pre_close(T) - raw_low(T)) / raw_pre_close(T))。
+    # 这里保留小数比例，导出时按 CASH_TRADES_PCT_COLUMNS 显示为百分数。
+    pierced = included["t_low_raw"].lt(included["t_pre_close_raw"])
+    valid_low = (
+        included["t_low_raw"].notna()
+        & included["t_pre_close_raw"].notna()
+        & included["t_pre_close_raw"].gt(0)
+    )
+    pierce_pct = (included["t_pre_close_raw"] - included["t_low_raw"]) / included[
+        "t_pre_close_raw"
+    ]
     pierce_pct = pierce_pct.where(pierced, 0.0)
     pierce_pct = pierce_pct.where(valid_low, np.nan).replace([np.inf, -np.inf], np.nan)
     context = pd.DataFrame(
@@ -2240,6 +2292,7 @@ def build_export_context(included: pd.DataFrame) -> pd.DataFrame:
             "ts_code": included["ts_code"].astype(str),
             "industry": industry.to_numpy(),
             "t_circ_mv_yi": (included["t_circ_mv"] / 10000.0).round(2).to_numpy(),
+            "volume_ratio": included["volume_ratio"].round(4).to_numpy(),
             "amount_ratio_t_prev": included["amount_ratio_t_prev"].round(4).to_numpy(),
             # T+1 开盘相对 T 日收盘的原始价高开比例：
             # (open_raw(T+1) - close_raw(T)) / close_raw(T)
@@ -2280,7 +2333,11 @@ def build_cash_trades_export(
             out[column] = out[column].fillna("").astype(str)
     for column in CASH_TRADES_PCT_COLUMNS:
         if column in out.columns:
-            out[column] = out[column].map(lambda value: fmt_pct(value, signed=False))
+            # 刺破百分比与 DB 的 low_break_pre_close_pct 一样保留 6 位小数。
+            digits = 6 if column == "t_low_pierce_pct" else 2
+            out[column] = out[column].map(
+                lambda value, d=digits: fmt_pct(value, signed=False, digits=d)
+            )
     if "exit_offset" in out.columns:
         out["exit_offset"] = out["exit_offset"].map(
             lambda value: "" if pd.isna(value) else int(value)
@@ -2446,6 +2503,12 @@ def build_cash_report(
         f"- 统计区间：`{start}` ~ `{end}`",
         f"- T 日高开区间：`{fmt_range(args.gap)}`",
         f"- T 日收盘涨跌幅区间：`{fmt_range(args.close_chg)}`",
+        "- T 日量比下限："
+        + (
+            f"`>= {args.volume_ratio_lower_bound:g}`（T 成交量/T-1 成交量）"
+            if args.volume_ratio_lower_bound > 0
+            else "`不限`（0 = 关闭）"
+        ),
         f"- 涨幅条件：{fmt_n_days_rise(args.n_days_rise)}",
         f"- T+1 买入低开区间（原始价，相对 T 日收盘）：`{fmt_entry_gap_ranges(args.entry_gap)}`",
         f"- 买入 delta：`{args.delta:g}%`（0 = 开盘价买入）",
@@ -2646,6 +2709,11 @@ def main(
         raise SystemExit("--delta 必须 >= 0（百分点；0 = 开盘价买入）")
     if args.sell_n < 2:
         raise SystemExit("--sell-n 必须 >= 2（T+1 买入，最早 T+2 卖出）")
+    if (
+        not np.isfinite(args.volume_ratio_lower_bound)
+        or args.volume_ratio_lower_bound < 0
+    ):
+        raise SystemExit("--volume-ratio-lower-bound 必须 >= 0（填 0 表示关闭）")
     for name, rng in (
         ("--gap", args.gap),
         ("--close-chg", args.close_chg),
@@ -2666,6 +2734,12 @@ def main(
     print(f"  命中策略：{strategy}")
     print(f"  T日高开：{fmt_range(args.gap)}（闭区间）")
     print(f"  T日收盘涨跌幅：{fmt_range(args.close_chg)}（闭区间）")
+    volume_ratio_text = (
+        f">= {args.volume_ratio_lower_bound:g}"
+        if args.volume_ratio_lower_bound > 0
+        else "不限（0 = 关闭）"
+    )
+    print(f"  T日量比（T成交量/T-1成交量）：{volume_ratio_text}")
     print(f"  涨幅条件：{fmt_n_days_rise(args.n_days_rise)}")
     print(
         f"  T+1买入低开（原始价，相对T日收盘）："
@@ -2723,6 +2797,7 @@ def main(
         delta_pct=args.delta,
         require_low_support=args.require_low_support,
         sell_n=args.sell_n,
+        volume_ratio_lower_bound=args.volume_ratio_lower_bound,
     )
     included = samples[samples["included"]].copy()
     if included.empty:
@@ -2743,6 +2818,7 @@ def main(
         & samples["passed_close"]
         & samples["passed_rise"]
         & samples["passed_entry_gap"]
+        & samples["passed_volume_ratio"]
     )
     if args.require_low_support:
         filters_mask &= samples["passed_low_support"]
@@ -2806,6 +2882,7 @@ def main(
             "end": end,
             "gap_range": list(args.gap),
             "close_chg_range": list(args.close_chg),
+            "volume_ratio_lower_bound": args.volume_ratio_lower_bound,
             "n_days_rise": args.n_days_rise,
             "entry_gap_range": (
                 list(args.entry_gap[0]) if len(args.entry_gap) == 1 else None
