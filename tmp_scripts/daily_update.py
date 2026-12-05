@@ -12,6 +12,7 @@
 5. quant notify 等价：默认推送三张卡（今日最终推荐 + 趋势跌停/涨停洗盘 + 多策略共振）；
    非交易日自动跳过推送，推送失败返回非零退出码
    （数据已更新完成，可单独运行 uv run quant notify 补推）。
+任一步失败都会尝试推送一张“量化任务异常”告警卡；告警失败只写日志，不掩盖原始错误。
 """
 
 from __future__ import annotations
@@ -56,6 +57,14 @@ def _banner(step: str) -> None:
     print("=" * 64)
 
 
+def _alert(stage: str, detail: str, hint: str = "") -> None:
+    """推送失败告警；告警本身失败只记日志，不能掩盖原始错误。"""
+    try:
+        notify.send_alert(stage, detail, hint)
+    except Exception:  # noqa: BLE001 - 告警失败不能阻断退出流程
+        logger.exception("失败告警发送失败")
+
+
 def _check_cache(marks: dict[str, str]) -> tuple[list[str], list[str], list[str]]:
     """刷新过期缓存并返回（已刷新、无缓存、刷新失败）表名。"""
     refreshed: list[str] = []
@@ -88,6 +97,8 @@ def main(skip_notify: bool = False) -> int:
         logger.exception("行情更新失败")
         print(f"\n行情更新失败：{exc}")
         print("已入库部分不受影响，水位线未推进；请稍后直接重跑本脚本。")
+        _alert("第 1 步 / 5：行情更新失败", str(exc),
+               "已入库部分不受影响；修复后直接重跑本脚本即可从水位线续写。")
         return 1
     for name, rows in results.items():
         print(f"  {name}: 已写入 {rows} 行")
@@ -99,6 +110,8 @@ def main(skip_notify: bool = False) -> int:
         logger.exception("命中表更新失败")
         print(f"\n命中表更新失败：{exc}")
         print("行情已入库；请修复后重跑本脚本，命中表会从水位线续写。")
+        _alert("第 2 步 / 5：命中表更新失败", str(exc),
+               "行情已入库；修复后重跑本脚本，命中表会从水位线续写。")
         return 1
     for name, rows in hit_rows.items():
         print(f"  hit_{name}: 已写入 {rows} 行")
@@ -110,6 +123,8 @@ def main(skip_notify: bool = False) -> int:
         logger.exception("涨跌停表更新失败")
         print(f"\n涨跌停表更新失败：{exc}")
         print("行情与命中表已更新；请修复后重跑本脚本，涨跌停表会从水位线续写。")
+        _alert("第 3 步 / 5：涨跌停表更新失败", str(exc),
+               "行情与命中表已更新；修复后重跑本脚本，涨跌停表会从水位线续写。")
         return 1
     for name, rows in limit_rows.items():
         print(f"  {name}: 已写入 {rows} 行")
@@ -143,6 +158,10 @@ def main(skip_notify: bool = False) -> int:
         print()
         print(f"未完成：派生表 {unfinished or '无'}，行情表 {missing_data or '无'}，"
               f"缓存刷新失败 {cache_failed or '无'}；用时 {elapsed:.1f} 秒，请重跑本脚本。")
+        _alert("第 4 步 / 5：状态校验未通过",
+               f"派生表未追平 {unfinished or '无'}；行情表未追平 {missing_data or '无'}；"
+               f"缓存刷新失败 {cache_failed or '无'}",
+               "数据已入库，修复后重跑本脚本即可。")
         return 1
 
     if skip_notify:
@@ -166,6 +185,8 @@ def main(skip_notify: bool = False) -> int:
         logger.exception("飞书推送失败")
         print(f"\n飞书推送失败：{exc}")
         print("数据更新与校验已完成；修复后可单独运行 uv run quant notify 补推。")
+        _alert("第 5 步 / 5：飞书推送失败", str(exc),
+               "数据更新与校验已完成；修复后运行 uv run quant notify 补推。")
         return 1
     failed = []
     for name, status in statuses.items():
@@ -178,6 +199,8 @@ def main(skip_notify: bool = False) -> int:
     if failed:
         print(f"推送失败：{'、'.join(failed)}；"
               f"可运行 uv run quant notify -s <策略> 补推。用时 {elapsed:.1f} 秒。")
+        _alert("第 5 步 / 5：部分卡片推送失败", "、".join(failed),
+               "其余卡片已发送；可运行 uv run quant notify -s <策略> 补推失败卡片。")
         return 1
     print(f"全部完成：行情、{len(schemas.HIT_TABLES)} 张命中表与 "
           f"{len(schemas.LIMIT_TABLES)} 张涨跌停表均已追平最新交易日 {latest}，"
@@ -186,4 +209,11 @@ def main(skip_notify: bool = False) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main(**vars(_parse_args())))
+    try:
+        exit_code = main(**vars(_parse_args()))
+    except Exception as exc:  # noqa: BLE001 - 兜底告警后按失败退出
+        logger.exception("daily_update 异常退出")
+        _alert("脚本异常退出", str(exc),
+               "查看 logs/daily_update.log 后重跑本脚本；数据更新幂等可续跑。")
+        exit_code = 1
+    sys.exit(exit_code)

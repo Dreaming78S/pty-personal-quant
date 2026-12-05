@@ -831,3 +831,45 @@ def test_notify_hits_default_uses_recommend_and_co(monkeypatch):
 
     assert sent == [message]
     assert results == {"今日最终推荐": "已发送"}
+
+
+def test_format_alert_message_uses_red_header():
+    message = notify.format_alert_message("第 1 步 / 5：行情更新失败",
+                                          "MySQL 建连超时", "重跑即可")
+
+    payload = notify.feishu_payload(message)
+
+    assert message.title == "【量化任务异常】第 1 步 / 5：行情更新失败"
+    assert message.has_hits is False
+    assert payload["card"]["header"]["template"] == "red"
+    assert "MySQL 建连超时" in "\n".join(message.lines)
+    assert "重跑即可" in "\n".join(message.lines)
+
+
+def test_send_alert_skips_without_webhook(monkeypatch):
+    monkeypatch.setattr(notify, "get_settings",
+                        lambda: SimpleNamespace(feishu_webhook_url=None,
+                                                feishu_webhook_secret=None))
+    monkeypatch.setattr(notify, "send_message",
+                        lambda *args, **kwargs: pytest.fail("未配置 webhook 时不应发送"))
+
+    assert notify.send_alert("阶段", "原因") is False
+
+
+def test_send_alert_posts_to_webhook(monkeypatch):
+    monkeypatch.setattr(notify, "get_settings",
+                        lambda: SimpleNamespace(
+                            feishu_webhook_url="https://hook",
+                            feishu_webhook_secret="s3cret"))
+    sent = []
+    monkeypatch.setattr(notify, "send_message",
+                        lambda url, message, secret=None: sent.append(
+                            (url, message, secret)))
+
+    assert notify.send_alert("阶段", "原因", "处理建议") is True
+
+    assert len(sent) == 1
+    url, message, secret = sent[0]
+    assert url == "https://hook"
+    assert secret == "s3cret"
+    assert message.title == "【量化任务异常】阶段"

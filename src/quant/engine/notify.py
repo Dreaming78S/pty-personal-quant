@@ -26,6 +26,7 @@ COMBINED_WINDOW_DAYS = 5
 PAIR_MESSAGE_KEY = "趋势跌停+涨停洗盘"
 PAIR_STRATEGIES = ("uptrend_limit_down", "limit_up_shakeout")
 RECOMMEND_MESSAGE_KEY = "今日最终推荐"
+ALERT_MESSAGE_KEY = "量化任务异常"
 RETRY_ATTEMPTS = 3
 RETRY_DELAY_SECONDS = 1.0
 BUILD_ATTEMPTS = 3
@@ -40,6 +41,8 @@ class FeishuMessage(NamedTuple):
     lines: tuple[str, ...]
     has_hits: bool
     template: str = "blue"
+    # 告警等特殊卡片需要保留红色，不受“无命中自动转灰”影响
+    force_template: bool = False
 
 
 def resolve_strategies(strategy: str) -> list[str]:
@@ -179,7 +182,8 @@ def feishu_payload(message: FeishuMessage, secret: str | None = None,
         "config": {"wide_screen_mode": True},
         "header": {
             "title": {"tag": "plain_text", "content": message.title},
-            "template": message.template if message.has_hits else "grey",
+            "template": (message.template
+                         if message.has_hits or message.force_template else "grey"),
         },
         "elements": [{
             "tag": "div",
@@ -230,6 +234,35 @@ def send_message(webhook_url: str, message: FeishuMessage,
             raise RuntimeError(
                 f"飞书返回错误：code={result.get('code')} msg={result.get('msg')}")
         return
+
+
+def format_alert_message(stage: str, detail: str, hint: str = "") -> FeishuMessage:
+    """任务失败告警卡片：红色标题，不随“无命中”转灰。"""
+    lines = [
+        f"**时间**：{time.strftime('%Y-%m-%d %H:%M')}",
+        f"**阶段**：{stage}",
+        f"**原因**：{detail}",
+    ]
+    if hint:
+        lines.append(f"**处理**：{hint}")
+    return FeishuMessage(f"【{ALERT_MESSAGE_KEY}】{stage}", tuple(lines),
+                         False, "red", True)
+
+
+def send_alert(stage: str, detail: str, hint: str = "") -> bool:
+    """推送任务失败告警；未配置 webhook 时只记日志并返回 False。
+
+    调用方应把异常吞掉，告警失败不能掩盖原始错误。
+    """
+    settings = get_settings()
+    if not settings.feishu_webhook_url:
+        logger.warning("未配置 FEISHU_WEBHOOK_URL，跳过失败告警：%s：%s",
+                       stage, detail)
+        return False
+    send_message(settings.feishu_webhook_url,
+                 format_alert_message(stage, detail, hint),
+                 settings.feishu_webhook_secret)
+    return True
 
 
 def _check_watermark(name: str, target: str) -> None:
