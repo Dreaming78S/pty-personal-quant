@@ -449,6 +449,49 @@ def test_limit_up_pullback_hit_table_columns_and_ddl():
     assert "prev_hit" not in spec.columns
 
 
+def test_limit_up_shakeout_hit_table_columns_and_ddl():
+    spec = schemas.HIT_TABLES["hit_limit_up_shakeout"]
+    assert spec.columns == (
+        "ts_code", "trade_date", "rank", "name", "industry",
+        "market_capitalization",
+        "close", "raw_close", "close_retreat_pct", "change_pct",
+        "high_open_pct", "turnover_rate", "signal_day_amt",
+        "ma5", "ma5_turn_up", "ma10", "ma10_turn_up",
+        "ma24", "ma24_turn_up",
+        "limit_up_day_amt", "limit_up_day_turnover_rate",
+        "limit_up_day_body_gain_pct", "limit_up_board_seq",
+        "volume_ratio", "amount_ratio", "low_break_pre_close_pct",
+        "params",
+    )
+    assert "PRIMARY KEY (ts_code, trade_date)" in spec.ddl
+    assert "KEY idx_trade_date (trade_date)" in spec.ddl
+    assert "signal_day_amt DECIMAL" in spec.ddl
+    assert "limit_up_board_seq INT" in spec.ddl
+    assert "amount_ratio DECIMAL" in spec.ddl
+    assert "score" not in spec.columns
+    assert "prev_hit" not in spec.columns
+
+
+def test_new_hit_tables_default_to_generic_columns():
+    # 新策略未登记 CUSTOM_HIT_COLUMNS 时，必须沿用 hit_ma_volume 的通用字段。
+    spec = schemas._hit_table_spec("brand_new_strategy")
+    assert spec.columns == schemas.HIT_COLUMNS
+    assert "score" in spec.columns
+    assert "prev_hit" in spec.columns
+    assert "hit_10d" in spec.columns
+    assert set(schemas.CUSTOM_HIT_COLUMNS) == {
+        "hit_resistance_breakout",
+        "hit_limit_up_pullback",
+        "hit_limit_up_shakeout",
+    }
+
+
+def test_hit_amount_select_normalizes_units():
+    assert schemas.hit_amount_select("hit_ma_volume") == "`amount` AS `amount`"
+    assert schemas.hit_amount_select("hit_limit_up_shakeout") == (
+        "(`signal_day_amt` * 100000) AS `amount`")
+
+
 def test_migrate_hit_columns_adds_missing_columns(monkeypatch):
     executed = []
 

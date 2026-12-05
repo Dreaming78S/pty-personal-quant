@@ -293,7 +293,8 @@ def build_recommendations(date: str | None = None,
         for name in schemas.HIT_STRATEGIES:
             table = schemas.hit_table_name(name)
             rows = db.read_df(
-                f"SELECT ts_code, `rank`, name, industry, raw_close, amount "
+                f"SELECT ts_code, `rank`, name, industry, raw_close, "
+                f"{schemas.hit_amount_select(table)} "
                 f"FROM `{table}` WHERE trade_date=%s", (target,))
             if rows.empty:
                 continue

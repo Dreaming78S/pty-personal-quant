@@ -304,7 +304,8 @@ def build_co_message(date: str | None = None) -> FeishuMessage:
         _check_watermark(name, target)
         table = schemas.hit_table_name(name)
         rows = db.read_df(
-            f"SELECT ts_code, name, industry, raw_close, amount "
+            f"SELECT ts_code, name, industry, raw_close, "
+            f"{schemas.hit_amount_select(table)} "
             f"FROM `{table}` WHERE trade_date=%s", (target,))
         if rows.empty:
             continue
@@ -323,7 +324,8 @@ def build_pair_message(date: str | None = None) -> FeishuMessage:
         _check_watermark(name, target)
         table = schemas.hit_table_name(name)
         rows = db.read_df(
-            f"SELECT ts_code, name, industry, raw_close, amount "
+            f"SELECT ts_code, name, industry, raw_close, "
+            f"{schemas.hit_amount_select(table)} "
             f"FROM `{table}` WHERE trade_date=%s", (target,))
         if rows.empty:
             continue
@@ -399,10 +401,11 @@ def build_combined_message(date: str | None = None) -> FeishuMessage:
     if not window:
         window = [target]
 
+    base_table = schemas.hit_table_name(COMBINED_BASE_STRATEGY)
     rise_rows = db.read_df(
-        f"SELECT ts_code, name, industry, raw_close, amount "
-        f"FROM `{schemas.hit_table_name(COMBINED_BASE_STRATEGY)}` "
-        f"WHERE trade_date=%s", (target,))
+        f"SELECT ts_code, name, industry, raw_close, "
+        f"{schemas.hit_amount_select(base_table)} "
+        f"FROM `{base_table}` WHERE trade_date=%s", (target,))
     frames = []
     for name in sorted(list_strategies()):
         if name == COMBINED_BASE_STRATEGY:
