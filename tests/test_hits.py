@@ -122,6 +122,32 @@ def test_fill_hits_defaults_to_20180101_without_watermark(monkeypatch):
     assert calls == {"start": "20180101", "end": "20240105"}
 
 
+def test_fill_hits_uses_per_strategy_default_start(monkeypatch):
+    patch_deps(monkeypatch)
+    monkeypatch.setattr(hits.loader, "resolve_trade_date",
+                        lambda date=None: "20250110")
+    for name, expected in (("resistance_breakout", "20180101"),
+                           ("limit_up_pullback", "20240101")):
+        calls = {}
+        monkeypatch.setattr(hits.ingest, "trade_dates_between",
+                            lambda start, end: calls.update(start=start, end=end)
+                            or [])
+        hits.fill_hits(name)
+        assert calls == {"start": expected, "end": "20250110"}
+
+
+def test_fill_hits_explicit_from_date_overrides_per_strategy_default(monkeypatch):
+    calls = {}
+    patch_deps(monkeypatch)
+    monkeypatch.setattr(hits.ingest, "trade_dates_between",
+                        lambda start, end: calls.update(start=start, end=end)
+                        or ["20240103"])
+
+    hits.fill_hits("resistance_breakout", from_date="20240103")
+
+    assert calls["start"] == "20240103"
+
+
 def test_fill_hits_resumes_from_watermark(monkeypatch):
     calls = {}
     patch_deps(monkeypatch, watermark="20240103")

@@ -133,3 +133,17 @@ def test_compute_signals_uses_prepared_columns():
     signals = selection.compute_signals(s, make_market())
     by_code = signals.groupby("ts_code")["signal"].any().to_dict()
     assert by_code == {"600000.SH": False, "600001.SH": True}
+
+
+def test_compute_signals_with_details_appends_strategy_columns():
+    class DetailStrategy(AboveStrategy):
+        def hit_details(self, bars, signal):
+            return pd.DataFrame({"double_close": bars["close"] * 2},
+                                index=bars.index)
+
+    s = DetailStrategy(threshold=10.5)
+    signals = selection.compute_signals_with_details(s, make_market())
+
+    assert "double_close" in signals.columns
+    assert list(signals["double_close"].iloc[:3]) == [22.0, 22.0, 22.0]
+    assert list(signals["double_close"].iloc[3:]) == [24.0, 24.0, 24.0]

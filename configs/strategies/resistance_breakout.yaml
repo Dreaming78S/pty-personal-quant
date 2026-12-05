@@ -1,0 +1,37 @@
+strategy: resistance_breakout
+
+# 策略：前 N 日窄幅平台后，T 日放量长阳突破平台高点。
+# 平台窗口 = T-lookback_days .. T-1（不含 T）；价格与成交量使用后复权行情。
+# 百分比参数使用百分数口径：25.0 = 25%，5.0 = 5%。
+# 修改本文件后必须重算命中表（显式传 --from-date 才会清空该区间旧口径数据）。
+# 该策略的命中表默认从 2018-01-01 开始记录（与行情数据起点一致）；
+# 如需重算全部历史：uv run quant hits update -s resistance_breakout --from-date 2018-01-01
+params:
+  # 平台回溯交易日数（不含信号日 T）。
+  lookback_days: 70
+
+  # 平台最高点至少要在多少个交易日前出现；0 = 关闭该条件。
+  # 判定用“最近 min_peak_days-1 个交易日内没有出现平台最高价”，
+  # 等价于高点距今 >= min_peak_days；对并列高点比“首次出现位置”更严格。
+  min_peak_days: 10
+
+  # 平台振幅上限（%）：
+  #   (平台最高价 - 平台最低价) / 平台最低价 * 100 <= max_range_pct
+  # 0 = 关闭振幅条件。
+  max_range_pct: 25.0
+
+  # 突破阈值：0 = 今日收盘 >= 平台最高价；-0.02 = 允许收盘到平台高点的 98%。
+  breakout_ratio: 0.0
+
+  # 今日最小涨幅（%），要求严格大于该值。
+  min_change_pct: 3.0
+
+  # 今日成交量 / 前 volume_ma_period 日均量（不含今日）的下限。
+  volume_ratio: 1.2
+  volume_ma_period: 5
+
+  # 可选均线多头排列过滤：MA短 > MA中 > MA长。
+  enable_ma_bullish: false
+  ma_short_period: 5
+  ma_mid_period: 10
+  ma_long_period: 20

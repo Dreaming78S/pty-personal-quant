@@ -7,8 +7,8 @@ from quant.engine.loader import UniverseFilters
 from quant.strategies.base import Strategy
 
 
-def compute_signals(strategy: Strategy, market: pd.DataFrame,
-                    rank_by: str = "amount") -> pd.DataFrame:
+def _compute_signals(strategy: Strategy, market: pd.DataFrame,
+                     rank_by: str, with_details: bool) -> pd.DataFrame:
     market = strategy.prepare(market)
     frames = []
     for ts_code, group in market.groupby("ts_code", sort=False):
@@ -17,15 +17,37 @@ def compute_signals(strategy: Strategy, market: pd.DataFrame,
         scores = strategy.rank(group)
         if scores is None:
             scores = group[rank_by]
-        frames.append(pd.DataFrame({
+        frame = pd.DataFrame({
             "ts_code": ts_code,
             "trade_date": group["trade_date"].values,
             "signal": signals.fillna(False).astype(bool).values,
             "score": pd.to_numeric(scores, errors="coerce").values,
-        }))
+        })
+        if with_details:
+            details = strategy.hit_details(group, signals)
+            if details is not None:
+                if len(details) != len(frame):
+                    raise ValueError(
+                        f"{strategy.name} hit_details 长度不一致："
+                        f"{len(details)} != {len(frame)}")
+                frame = pd.concat(
+                    [frame, details.reset_index(drop=True)], axis=1)
+        frames.append(frame)
     if not frames:
-        return pd.DataFrame(columns=["ts_code", "trade_date", "signal", "score"])
+        columns = ["ts_code", "trade_date", "signal", "score"]
+        return pd.DataFrame(columns=columns)
     return pd.concat(frames, ignore_index=True)
+
+
+def compute_signals(strategy: Strategy, market: pd.DataFrame,
+                    rank_by: str = "amount") -> pd.DataFrame:
+    return _compute_signals(strategy, market, rank_by, with_details=False)
+
+
+def compute_signals_with_details(strategy: Strategy, market: pd.DataFrame,
+                                 rank_by: str = "amount") -> pd.DataFrame:
+    """与 compute_signals 相同，额外拼接策略的 hit_details 列。"""
+    return _compute_signals(strategy, market, rank_by, with_details=True)
 
 
 def run_selection(strategy: Strategy, trade_date: str, top_n: int | None = None,

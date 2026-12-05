@@ -363,16 +363,19 @@ def test_migrate_adds_missing_column(monkeypatch):
     assert "AFTER `circ_mv`" in executed[0]
 
 
-def test_hit_tables_cover_eight_strategies():
+def test_hit_tables_cover_all_strategies():
     assert schemas.HIT_STRATEGIES == ("ma_volume", "turtle_trade",
                                       "high_tight_flag", "limit_up_shakeout",
                                       "uptrend_limit_down", "rps_breakout",
                                       "rise_shrink_pullback",
-                                      "limit_up_tight_breakout")
+                                      "limit_up_tight_breakout",
+                                      "resistance_breakout",
+                                      "limit_up_pullback")
     assert set(schemas.HIT_TABLES) == {
         "hit_ma_volume", "hit_turtle_trade", "hit_high_tight_flag",
         "hit_limit_up_shakeout", "hit_uptrend_limit_down", "hit_rps_breakout",
         "hit_rise_shrink_pullback", "hit_limit_up_tight_breakout",
+        "hit_resistance_breakout", "hit_limit_up_pullback",
     }
 
 
@@ -403,6 +406,49 @@ def test_hit_tables_include_industry_and_history_columns():
         assert fragment in ddl
 
 
+def test_resistance_breakout_hit_table_columns_and_ddl():
+    spec = schemas.HIT_TABLES["hit_resistance_breakout"]
+    assert spec.columns == (
+        "ts_code", "trade_date", "rank", "name", "industry", "close",
+        "raw_close", "amount", "params", "peak_days", "range_pct",
+        "change_pct", "volume_ratio", "is_ma_bullish", "market_cap",
+    )
+    assert "PRIMARY KEY (ts_code, trade_date)" in spec.ddl
+    assert "KEY idx_trade_date (trade_date)" in spec.ddl
+    assert "按change_pct降序" in spec.ddl
+    assert "peak_days INT" in spec.ddl
+    assert "range_pct DECIMAL" in spec.ddl
+    assert "change_pct DECIMAL" in spec.ddl
+    assert "volume_ratio DECIMAL" in spec.ddl
+    assert "is_ma_bullish VARCHAR(2)" in spec.ddl
+    assert "market_cap DECIMAL" in spec.ddl
+    assert "score" not in spec.columns
+    assert "prev_hit" not in spec.columns
+
+
+def test_limit_up_pullback_hit_table_columns_and_ddl():
+    spec = schemas.HIT_TABLES["hit_limit_up_pullback"]
+    assert spec.columns == (
+        "ts_code", "trade_date", "rank", "name", "industry", "close",
+        "raw_close", "amount", "params", "trading_days_since_limit_up",
+        "limit_up_day_volume_ratio", "selection_day_rise",
+        "selection_day_volume_ratio", "is_over_ma5",
+        "market_capitalization", "pullback_range",
+    )
+    assert "PRIMARY KEY (ts_code, trade_date)" in spec.ddl
+    assert "KEY idx_trade_date (trade_date)" in spec.ddl
+    assert "按selection_day_volume_ratio降序" in spec.ddl
+    assert "trading_days_since_limit_up INT" in spec.ddl
+    assert "limit_up_day_volume_ratio DECIMAL" in spec.ddl
+    assert "selection_day_rise DECIMAL" in spec.ddl
+    assert "selection_day_volume_ratio DECIMAL" in spec.ddl
+    assert "is_over_ma5 VARCHAR(2)" in spec.ddl
+    assert "market_capitalization DECIMAL" in spec.ddl
+    assert "pullback_range DECIMAL" in spec.ddl
+    assert "score" not in spec.columns
+    assert "prev_hit" not in spec.columns
+
+
 def test_migrate_hit_columns_adds_missing_columns(monkeypatch):
     executed = []
 
@@ -417,11 +463,14 @@ def test_migrate_hit_columns_adds_missing_columns(monkeypatch):
 
     applied = schemas.migrate_hit_columns()
 
-    expected = len(schemas.HIT_TABLES) * len(schemas.HIT_ADDED_COLUMNS)
+    generic_tables = [spec for spec in schemas.HIT_TABLES.values()
+                      if spec.columns == schemas.HIT_COLUMNS]
+    expected = len(generic_tables) * len(schemas.HIT_ADDED_COLUMNS)
     assert len(applied) == expected
     assert len(executed) == expected
     assert all("ADD COLUMN" in sql for sql in executed)
     assert "hit_ma_volume.industry" in applied
+    assert "hit_resistance_breakout.industry" not in applied
 
 
 def test_migrate_hit_columns_skips_present_columns(monkeypatch):

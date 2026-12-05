@@ -297,7 +297,7 @@ CREATE TABLE IF NOT EXISTS ingest_log (
 HIT_STRATEGIES: tuple[str, ...] = (
     "ma_volume", "turtle_trade", "high_tight_flag", "limit_up_shakeout",
     "uptrend_limit_down", "rps_breakout", "rise_shrink_pullback",
-    "limit_up_tight_breakout",
+    "limit_up_tight_breakout", "resistance_breakout", "limit_up_pullback",
 )
 
 HIT_COLUMNS: tuple[str, ...] = (
@@ -347,14 +347,106 @@ CREATE TABLE IF NOT EXISTS `{table}` (
 """
 
 
-# 派生的策略命中表：不参与 Tushare 抓取、缓存镜像与夜间重建清空。
-HIT_TABLES: dict[str, TableSpec] = {
-    hit_table_name(strategy): TableSpec(
-        name=hit_table_name(strategy),
+RESISTANCE_BREAKOUT_HIT_COLUMNS: tuple[str, ...] = (
+    "ts_code", "trade_date", "rank", "name", "industry", "close",
+    "raw_close", "amount", "params", "peak_days", "range_pct",
+    "change_pct", "volume_ratio", "is_ma_bullish", "market_cap",
+)
+
+LIMIT_UP_PULLBACK_HIT_COLUMNS: tuple[str, ...] = (
+    "ts_code", "trade_date", "rank", "name", "industry", "close",
+    "raw_close", "amount", "params", "trading_days_since_limit_up",
+    "limit_up_day_volume_ratio", "selection_day_rise",
+    "selection_day_volume_ratio", "is_over_ma5",
+    "market_capitalization", "pullback_range",
+)
+
+# 个别命中表使用专用列（其余表沿用 HIT_COLUMNS）。
+CUSTOM_HIT_COLUMNS: dict[str, tuple[str, ...]] = {
+    "hit_resistance_breakout": RESISTANCE_BREAKOUT_HIT_COLUMNS,
+    "hit_limit_up_pullback": LIMIT_UP_PULLBACK_HIT_COLUMNS,
+}
+
+
+def _resistance_breakout_hit_ddl() -> str:
+    return """
+CREATE TABLE IF NOT EXISTS `hit_resistance_breakout` (
+  ts_code VARCHAR(12) NOT NULL COMMENT 'TS代码',
+  trade_date CHAR(8) NOT NULL COMMENT '信号日期',
+  `rank` INT COMMENT '当日命中排名(按change_pct降序)',
+  name VARCHAR(32) COMMENT '股票名称(入库时快照)',
+  industry VARCHAR(32) COMMENT '所属行业(入库时快照)',
+  close DECIMAL(12,4) COMMENT '后复权收盘价',
+  raw_close DECIMAL(12,4) COMMENT '不复权收盘价',
+  amount DECIMAL(20,4) COMMENT '成交额(千元)',
+  params VARCHAR(512) COMMENT '策略参数JSON快照',
+  peak_days INT COMMENT '平台最高点距今交易日数',
+  range_pct DECIMAL(16,6) COMMENT '平台振幅(%)',
+  change_pct DECIMAL(16,6) COMMENT '信号日涨幅(%)',
+  volume_ratio DECIMAL(16,6) COMMENT '信号日量/前volume_ma_period日均量',
+  is_ma_bullish VARCHAR(2) NOT NULL DEFAULT '否' COMMENT '是否均线多头排列(是/否)',
+  market_cap DECIMAL(20,4) COMMENT '今日流通市值(亿元)',
+  PRIMARY KEY (ts_code, trade_date),
+  KEY idx_trade_date (trade_date)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='resistance_breakout历史命中'
+"""
+
+
+def _limit_up_pullback_hit_ddl() -> str:
+    return """
+CREATE TABLE IF NOT EXISTS `hit_limit_up_pullback` (
+  ts_code VARCHAR(12) NOT NULL COMMENT 'TS代码',
+  trade_date CHAR(8) NOT NULL COMMENT '信号日期',
+  `rank` INT COMMENT '当日命中排名(按selection_day_volume_ratio降序)',
+  name VARCHAR(32) COMMENT '股票名称(入库时快照)',
+  industry VARCHAR(32) COMMENT '所属行业(入库时快照)',
+  close DECIMAL(12,4) COMMENT '后复权收盘价',
+  raw_close DECIMAL(12,4) COMMENT '不复权收盘价',
+  amount DECIMAL(20,4) COMMENT '成交额(千元)',
+  params VARCHAR(512) COMMENT '策略参数JSON快照',
+  trading_days_since_limit_up INT COMMENT '找到的涨停距今天数(昨天涨停=1)',
+  limit_up_day_volume_ratio DECIMAL(16,6) COMMENT '涨停日量/前5日均量',
+  selection_day_rise DECIMAL(16,6) COMMENT '信号日涨幅(%)',
+  selection_day_volume_ratio DECIMAL(16,6) COMMENT '信号日量/前5日均量(不含今日)',
+  is_over_ma5 VARCHAR(2) NOT NULL DEFAULT '否' COMMENT '信号日是否站上MA5(是/否)',
+  market_capitalization DECIMAL(20,4) COMMENT '信号日流通市值(亿元)',
+  pullback_range DECIMAL(16,6) COMMENT '回调窗口最高到最低回撤比例',
+  PRIMARY KEY (ts_code, trade_date),
+  KEY idx_trade_date (trade_date)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='limit_up_pullback历史命中'
+"""
+
+
+CUSTOM_HIT_DDL = {
+    "hit_resistance_breakout": _resistance_breakout_hit_ddl,
+    "hit_limit_up_pullback": _limit_up_pullback_hit_ddl,
+}
+
+
+def _hit_table_spec(strategy: str) -> TableSpec:
+    table = hit_table_name(strategy)
+    custom_columns = CUSTOM_HIT_COLUMNS.get(table)
+    if custom_columns is not None:
+        ddl_func = CUSTOM_HIT_DDL.get(table)
+        if ddl_func is None:
+            raise ValueError(f"自定义命中表缺少 DDL：{table}")
+        return TableSpec(
+            name=table,
+            columns=custom_columns,
+            ddl=ddl_func(),
+            date_column="trade_date",
+        )
+    return TableSpec(
+        name=table,
         columns=HIT_COLUMNS,
-        ddl=_hit_ddl(hit_table_name(strategy), strategy),
+        ddl=_hit_ddl(table, strategy),
         date_column="trade_date",
     )
+
+
+# 派生的策略命中表：不参与 Tushare 抓取、缓存镜像与夜间重建清空。
+HIT_TABLES: dict[str, TableSpec] = {
+    hit_table_name(strategy): _hit_table_spec(strategy)
     for strategy in HIT_STRATEGIES
 }
 
@@ -549,7 +641,11 @@ def migrate() -> list[str]:
 def migrate_hit_columns() -> list[str]:
     """为已存在的 hit 表补齐新增列（幂等），返回实际执行的 <表>.<列> 列表。"""
     applied = []
-    for table in HIT_TABLES:
+    for table, spec in HIT_TABLES.items():
+        # 专用列命中表（如 hit_resistance_breakout / hit_limit_up_pullback）
+        # 不使用通用历史列。
+        if spec.columns != HIT_COLUMNS:
+            continue
         if not _table_exists(table):
             continue
         for column, definition in HIT_ADDED_COLUMNS:

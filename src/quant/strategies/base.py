@@ -73,3 +73,12 @@ class Strategy(ABC):
     def rank(self, bars: pd.DataFrame) -> pd.Series | None:
         """信号数超过持仓数时的排序分，默认 None（由引擎按 rank_by 排序）。"""
         return None
+
+    def hit_details(self, bars: pd.DataFrame,
+                    signal: pd.Series) -> pd.DataFrame | None:
+        """可选：为命中表提供额外列（与 bars 等长，index 对齐）。
+
+        默认返回 None；只有专用命中表（如 hit_resistance_breakout /
+        hit_limit_up_pullback）会消费。
+        """
+        return None

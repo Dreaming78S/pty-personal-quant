@@ -11,6 +11,12 @@ from quant.engine.loader import UniverseFilters
 from quant.strategies.base import get_strategy, list_strategies, load_strategy_config
 
 DEFAULT_START = "20180101"
+# 个别策略的默认起始日期（未列出的沿用 DEFAULT_START）。
+# limit_up_pullback 默认回填 2024-01-01 以来；
+# 如需全历史，显式传 --from-date 2018-01-01。
+STRATEGY_START_DATES = {
+    "limit_up_pullback": "20240101",
+}
 _WINDOWS = (3, 5, 10)
 DEFAULT_FILTERS = UniverseFilters(allowed_boards=("main",))
 STRATEGY_CONFIG_DIR = Path("configs/strategies")
@@ -41,20 +47,56 @@ def _resolve_strategies(strategy: str) -> list[str]:
     return names
 
 
-def _hit_detail(strategy, market: pd.DataFrame) -> pd.DataFrame:
+_HIT_BASE_COLUMNS = {
+    "ts_code", "trade_date", "rank", "name", "industry", "close",
+    "raw_close", "amount", "params",
+}
+
+
+def _hit_columns(table: str) -> list[str]:
+    """命中表列；测试里的临时 hit_* 表不在 schemas 中，回落到通用列。"""
+    if table in schemas.HIT_TABLES:
+        return schemas.columns_of(table)
+    return list(schemas.HIT_COLUMNS)
+
+
+def _hit_detail(strategy_name: str, strategy, market: pd.DataFrame) -> pd.DataFrame:
     """面板内全部交易日的命中明细（未按写库区间截取）：主板/非ST/非次新/非停牌。"""
-    signals = selection.compute_signals(strategy, market)
+    table = schemas.hit_table_name(strategy_name)
+    columns = _hit_columns(table)
+    custom = tuple(columns) != schemas.HIT_COLUMNS
+
+    signals = selection.compute_signals_with_details(strategy, market)
     eligible = loader.eligibility_mask(market, DEFAULT_FILTERS)
     base = market.loc[eligible, ["ts_code", "trade_date", "close",
-                                 "raw_close", "amount"]]
+                                 "raw_close", "amount"]].copy()
     candidates = signals[signals["signal"]]
-    merged = base.merge(candidates[["ts_code", "trade_date", "score"]],
+
+    if custom:
+        extra_cols = [c for c in columns if c not in _HIT_BASE_COLUMNS]
+        merge_cols = ["ts_code", "trade_date"] + extra_cols
+    else:
+        merge_cols = ["ts_code", "trade_date", "score"]
+    merged = base.merge(candidates[merge_cols],
                         on=["ts_code", "trade_date"], how="inner")
     if merged.empty:
         return merged
+
     merged["trade_date"] = merged["trade_date"].astype(str)
-    merged = merged.sort_values(["trade_date", "score"], ascending=[True, False])
-    merged["rank"] = merged.groupby("trade_date").cumcount() + 1
+    if custom:
+        rank_col = getattr(strategy, "hit_rank_column", None)
+        if not rank_col or rank_col not in merged.columns:
+            raise ValueError(
+                f"{strategy_name} 缺少有效 hit_rank_column：{rank_col!r}")
+        merged = merged.sort_values(
+            ["trade_date", rank_col, "ts_code"],
+            ascending=[True, False, True])
+        merged["rank"] = merged.groupby("trade_date").cumcount() + 1
+    else:
+        merged = merged.sort_values(["trade_date", "score"],
+                                    ascending=[True, False])
+        merged["rank"] = merged.groupby("trade_date").cumcount() + 1
+
     merged = merged.merge(loader.load_stock_names(), on="ts_code", how="left")
     merged = merged.merge(loader.load_stock_industries(), on="ts_code", how="left")
     return merged
@@ -99,7 +141,8 @@ def fill_hits(strategy: str = "all", from_date: str | None = None,
               to_date: str | None = None) -> dict[str, int]:
     """回填/增量写入 hit_<策略> 表，返回各策略写入行数。
 
-    起始日期取 from_date、已有水位线、DEFAULT_START 三者中最先可用的；
+    起始日期取 from_date、已有水位线、策略默认起始日
+    （STRATEGY_START_DATES，缺省 DEFAULT_START）三者中最先可用的；
     水位线只增不减，窗口内即使零命中也会推进，避免重复扫描。
     显式指定 from_date 视为重算：先清空区间旧数据再写入。
     """
@@ -110,7 +153,8 @@ def fill_hits(strategy: str = "all", from_date: str | None = None,
     plans = []
     for name, strat in strategies:
         watermark = ingest.get_watermark(hit_task_name(name))
-        start = from_date or watermark or DEFAULT_START
+        start = (from_date or watermark
+                 or STRATEGY_START_DATES.get(name, DEFAULT_START))
         dates = (ingest.trade_dates_between(start, end_cap)
                  if start <= end_cap else [])
         plans.append((name, strat, watermark, dates))
@@ -132,32 +176,37 @@ def fill_hits(strategy: str = "all", from_date: str | None = None,
         if not dates:
             results[name] = 0
             continue
-        detail = _hit_detail(strat, market)
+        table = schemas.hit_table_name(name)
+        columns = _hit_columns(table)
+        custom = tuple(columns) != schemas.HIT_COLUMNS
+        detail = _hit_detail(name, strat, market)
         latest = (detail[detail["trade_date"].isin(dates)].copy()
                   if not detail.empty else detail)
         if not latest.empty:
-            table = schemas.hit_table_name(name)
-            existing = db.read_df(
-                f"SELECT ts_code, trade_date FROM `{table}`")
-            keys = set(zip(existing["ts_code"].astype(str),
-                           existing["trade_date"].astype(str))) if not existing.empty else set()
-            if from_date:
-                keys = {k for k in keys if not (dates[0] <= k[1] <= dates[-1])}
-            keys |= set(zip(latest["ts_code"], latest["trade_date"]))
             latest["params"] = json.dumps(strat.p.model_dump(),
                                           ensure_ascii=False, sort_keys=True,
                                           default=str)
-            latest = _attach_history(latest, keys, rank_of)
-            latest = latest[list(schemas.HIT_COLUMNS)]
+            if custom:
+                latest = latest[list(columns)]
+            else:
+                existing = db.read_df(
+                    f"SELECT ts_code, trade_date FROM `{table}`")
+                keys = set(zip(existing["ts_code"].astype(str),
+                               existing["trade_date"].astype(str))) if not existing.empty else set()
+                if from_date:
+                    keys = {k for k in keys
+                            if not (dates[0] <= k[1] <= dates[-1])}
+                keys |= set(zip(latest["ts_code"], latest["trade_date"]))
+                latest = _attach_history(latest, keys, rank_of)
+                latest = latest[list(schemas.HIT_COLUMNS)]
         written = 0
         if from_date:
             # 显式指定起始日期视为重算：先清空区间内旧命中，避免语义变更后残留过期记录
-            db.execute(f"DELETE FROM `{schemas.hit_table_name(name)}` "
+            db.execute(f"DELETE FROM `{table}` "
                        "WHERE trade_date>=%s AND trade_date<=%s",
                        (dates[0], dates[-1]))
         if not latest.empty:
-            written = db.upsert_df(schemas.hit_table_name(name), latest,
-                                   columns=list(schemas.HIT_COLUMNS))
+            written = db.upsert_df(table, latest, columns=list(columns))
         ingest.set_watermark(hit_task_name(name),
                              max(watermark or "", dates[-1]))
         results[name] = written

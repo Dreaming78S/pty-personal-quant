@@ -1,0 +1,36 @@
+strategy: limit_up_pullback
+
+# 策略：涨停后回调企稳，T 日（信号日）放量上涨的“回马枪”。
+# 默认股票池为沪深主板；价格形态使用后复权价，涨停判定优先使用
+# stk_limit.up_limit 精确价（缺失时回落到主板 9.5%）。
+# 比例参数使用小数：0.30 = 30%，0.02 = 2%。
+# 该策略的命中表默认从 2024-01-01 开始记录。
+params:
+  # 最近一根满足放量条件的涨停必须发生在多少个交易日内（不含今日）。
+  limit_up_lookback_days: 15
+
+  # 涨停日成交量 / 前 5 日均量（不含涨停日）的下限。
+  limit_up_day_volume_ratio_threshold: 1.5
+
+  # 回调窗口（涨停次日 .. 今日，含今日）最高价到最低价回撤上限。
+  pullback_range_max: 0.30
+
+  # 回调窗口内至少一日成交量 <= 涨停日成交量 × 该比例。
+  volume_shrinkage_ratio_threshold: 0.50
+
+  # 回调窗口内所有收盘价 >= 涨停收盘 × support_ratio_threshold。
+  support_ratio_threshold: 0.85
+
+  # 回调窗口内所有收盘价 <= 涨停收盘 × resistance_ratio_threshold。
+  resistance_ratio_threshold: 1.15
+
+  # 信号日涨幅（相对昨日收盘）下限：严格大于该值。
+  selection_day_rise_threshold: 0.02
+
+  # 信号日成交量 / 前 5 日均量（不含今日）的下限。
+  # 注：参数说明与命中表列均按“前 5 日均量”口径；条件文字里
+  # “昨日成交量”是原始草稿的笔误，当前实现使用前 5 日均量。
+  selection_day_volume_ratio_threshold: 1.5
+
+  # 是否额外要求信号日收盘站上 MA5；命中表始终记录真实 is_over_ma5。
+  enable_over_ma5: false
