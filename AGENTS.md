@@ -30,6 +30,7 @@
 - 实际生效参数来自 `configs/strategies/<name>.yaml`；`quant list` 只打印代码默认值。修改 `Params` 字段时必须同步 YAML。
 - 因果性：策略拿到的是整段已加载历史，包含信号日之后的行。只能使用当前/过去行；禁止负向 `shift`、全序列归一化、未来窗口。选股和部分策略有因果性测试。横截面策略实现 `prepare(market)` 且必须返回副本；`rank()` 可覆盖默认的 `amount` 排序分。
 - 每个已注册策略都必须出现在 `HIT_STRATEGIES`，否则 `hits update -s all` 会指向不存在的表。增删名字时同步更新 `tests/test_schemas.py` 的元组断言。
+- 新策略默认使用通用命中表字段（`HIT_COLUMNS`，与 `hit_ma_volume` 相同），不要预先加入 `CUSTOM_HIT_COLUMNS`；只有用户明确要求重新设计某张命中表时，才登记定制列与 DDL。
 - `hit_<策略>` 表是派生数据：不参与 Tushare 抓取、缓存或夜间全量重建清空。`hits update -s X` 从 `ingest_log` 增量写入；缺省从 2018-01-01 起（`limit_up_pullback` 默认 2024-01-01），显式 `--from-date` 会先删除再重算该区间。改策略逻辑或参数后必须传 `--from-date`（如 2018-01-01），否则旧行会残留。
 - 新增策略还需要 `tests/test_strategy_<name>.py`、README 策略表一行，然后执行 `data init-db` 和 `hits update -s <name> --from-date 2018-01-01`（`limit_up_pullback` 按默认起点 2024-01-01）。完整清单见 README「策略变更标准操作流程」。
 - `limit_up_daily` / `limit_down_daily` 是行情派生表：只统计收盘封板，严格按 `60`/`00` 开头选主板，非当日 ST、非次新（上市满 60 个交易日）、非停牌；`raw_close` 对 `stk_limit.up_limit/down_limit` 判定。`quant limit update` 从 `ingest_log` 增量写入，显式 `--from-date` 先删区间再重算；水位线只前进。

@@ -49,11 +49,12 @@ uv run quant notify          # 6. 飞书推送默认三张卡（可选）
 
 - `uv run quant hits update -s all` 把每个策略历史上每日全部命中的股票写入对应 `hit_<策略名>` 表；默认从 2018-01-01 回填（与行情数据起点一致），水位线存 `ingest_log`，可增量续跑、幂等重跑。`limit_up_pullback` 例外：默认只从 2024-01-01 开始记录，需要全历史时显式传 `--from-date 2018-01-01`。已有旧表（水位线停留在 2024）时需显式 `--from-date 2018-01-01` 才能补齐历史
 - 显式传 `--from-date` 视为重算：先清空该区间旧命中再重新计算（策略口径调整后用它刷新历史）
-- 默认口径与 `select` 一致（沪深主板、非ST、上市≥60日、非停牌；`select` 可用 `--boards` 放宽）：`rank` 按 score 降序编号，`score` 为该策略排序分（成交额 / 流通市值 / RPS），`params` 保存当次运行的策略参数快照。`hit_resistance_breakout` / `hit_limit_up_pullback` 使用专用列（无 `score`/`prev_hit` 等），`rank` 分别按 `change_pct` / `selection_day_volume_ratio` 降序编号
+- 默认口径与 `select` 一致（沪深主板、非ST、上市≥60日、非停牌；`select` 可用 `--boards` 放宽）：`rank` 按 score 降序编号，`score` 为该策略排序分（成交额 / 流通市值 / RPS），`params` 保存当次运行的策略参数快照。`hit_resistance_breakout` / `hit_limit_up_pullback` / `hit_limit_up_shakeout` 使用专用列（无 `score`/`prev_hit`/`hit_*d` 等），`rank` 分别按 `change_pct` / `selection_day_volume_ratio` / `signal_day_amt` 降序编号
 - 字段（通用表）：`industry`（行业快照）、`prev_hit`（同策略上一交易日是否命中）、`hit_3d/hit_5d/hit_10d`（同策略前 3/5/10 个交易日命中天数，不含当日、停牌日占窗口）、`streak`（同策略连续命中天数，含当日）
 - `hit_resistance_breakout` 专用字段：`peak_days`（平台最高点距今交易日数）、`range_pct`（平台振幅%）、`change_pct`（信号日涨幅%）、`volume_ratio`（信号日量 / 前 N 日均量）、`is_ma_bullish`（是/否）、`market_cap`（今日流通市值，亿元）
 - `hit_limit_up_pullback` 专用字段：`trading_days_since_limit_up`（涨停距今天数）、`limit_up_day_volume_ratio`（涨停日量 / 前 5 日均量）、`selection_day_rise`（信号日涨幅%）、`selection_day_volume_ratio`（信号日量 / 前 5 日均量）、`is_over_ma5`（是/否）、`market_capitalization`（今日流通市值，亿元）、`pullback_range`（回调窗口最高→最低回撤比例）
-- 通用表的历史列（`prev_hit/hit_3d/...`）只统计**表内已记录的命中**（自 2018-01-02 起；受各策略暖机影响，部分策略的首个信号会晚于该日），每行都可用表自身复核；命中计算加载完整历史面板，结果与水位线、重跑次数无关（单日 `select` 对暖机期内长期停牌股可能略有差异）
+- `hit_limit_up_shakeout` 专用字段：`market_capitalization`（信号日流通市值，亿元）、`close_retreat_pct`（收盘较开盘回落幅度%，未回落记 0）、`change_pct`（信号日涨幅%，按 `raw_close/raw_pre_close`）、`high_open_pct`（高开幅度%，按 `raw_open/raw_pre_close`）、`turnover_rate`、`signal_day_amt`（信号日成交额，亿元）、`ma5/ma10/ma24` 及 `ma5_turn_up/ma10_turn_up/ma24_turn_up`、`limit_up_day_amt`（涨停日成交额，亿元）、`limit_up_day_turnover_rate`、`limit_up_day_body_gain_pct`（涨停日实体涨幅%）、`limit_up_board_seq`（截至涨停日的连续涨停板数，首板=1）、`volume_ratio`（信号日量/涨停日量）、`amount_ratio`（信号日成交额/涨停日成交额）、`low_break_pre_close_pct`（最低价刺破昨收幅度%，未刺破记 0；除权日按交易所除权后昨收）；`rank` 按 `signal_day_amt` 降序
+- 通用表的历史列（`prev_hit/hit_3d/...`）只统计**表内已记录的命中**（自 2018-01-02 起；受各策略暖机影响，部分策略的首个信号会晚于该日），每行都可用表自身复核；命中计算加载完整历史面板，结果与水位线、重跑次数无关（单日 `select` 对暖机期内长期停牌股可能略有差异）。三张专用命中表（`hit_resistance_breakout` / `hit_limit_up_pullback` / `hit_limit_up_shakeout`）不使用这些历史列
 - 命中表是派生数据：不参与 Tushare 抓取、本地 Parquet 缓存与夜间全量重建清空；`quant data status` 可查看行数与水位线
 
 ## 涨跌停股（limit_*_daily）
@@ -99,6 +100,13 @@ uv run quant data update -t daily_basic --from-date 2020-01-01       # 补 limit
 
 中断后断点续跑：直接重跑 `uv run quant data update -t stk_holdertrade`（不带 `--from-date`，程序从水位线继续）。
 
+- 专用命中表（`hit_resistance_breakout` / `hit_limit_up_pullback` / `hit_limit_up_shakeout`）结构变更不会被 `CREATE TABLE IF NOT EXISTS` 自动迁移。改表前先备份，再删除旧表并重建：
+  ```sql
+  -- 先备份：CREATE TABLE hit_xxx_bak AS SELECT * FROM hit_xxx;
+  DROP TABLE `hit_xxx`;
+  ```
+  然后执行 `uv run quant data init-db`，再按策略重算：`uv run quant hits update -s <策略> --from-date 2018-01-01`。`hit_limit_up_pullback` 默认起点为 2024-01-01，如需全历史显式传 2018-01-01。
+
 ## 夜间全量重建
 
 长时间增量更新后若出现数据空洞，或接口/字段变更需要彻底重刷，可在夜间（非交易时段）执行：
@@ -137,6 +145,7 @@ uv run python tmp_scripts/rebuild_data.py --skip-truncate    # 中断后不清�
 
 - `configs/strategies/<策略名>.yaml`：策略参数（CLI 会自动读取同名文件）
 - `uv run quant list` 展示的是代码默认参数；实际生效值以 `configs/strategies/<策略名>.yaml` 为准
+- `limit_up_shakeout` 的“昨日涨停”使用 `stk_limit.up_limit` **交易所精确价**（`raw_close >= up_limit - 1e-9`），不再使用 9.5% 涨幅阈值；`up_limit` 缺失的交易日不视为涨停
 - 新增/修改/暂时禁用/删除策略：见下方「策略变更标准操作流程」
 - 因果约定（重要）：`generate_signals` 收到的是该股票整段已加载历史（含信号日之后的行情），策略必须只使用每行 `trade_date` 及之前的数据，禁止负向 `shift`、全序列归一化、反向窗口等引用未来行情的写法
 
