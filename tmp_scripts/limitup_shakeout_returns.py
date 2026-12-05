@@ -86,7 +86,7 @@ from quant.engine.exit_tiers import (  # noqa: E402
 
 # ==============================================================================
 # 统一默认参数
-DEFAULT_START = "20180101"
+DEFAULT_START = "20261101"
 DEFAULT_END = "latest"
 
 DEFAULT_GAP = (0.00, 0.11)
@@ -102,7 +102,7 @@ DEFAULT_N_DAYS_RISE = "unlimited"
 #   ((-0.06, -0.01),)                       → 仅 [-6%, -1%]
 #   ((-0.06, -0.01), (-0.09, -0.08))        → [-6%, -1%] ∪ [-9%, -8%]
 # CLI 也可直接写：--entry-gap -0.06 -0.01 -0.09 -0.08
-DEFAULT_ENTRY_GAP: tuple[tuple[float, float], ...] = ((-0.06, -0.01),)
+DEFAULT_ENTRY_GAP: tuple[tuple[float, float], ...] = ((-0.04, -0.01),)
 
 # T+1 限价买入下探深度 delta（百分点）：0 = 开盘价买入
 DEFAULT_DELTA = 0
