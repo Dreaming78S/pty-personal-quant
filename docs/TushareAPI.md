@@ -1,6 +1,6 @@
 # Tushare 数据接口文档整理
 
-> 本文档整理自 Tushare Pro 官网（https://tushare.pro/document/2）数据接口页面，涵盖**基础数据、行情数据、财务数据**三大类共 18 个常用接口。
+> 本文档整理自 Tushare Pro 官网（https://tushare.pro/document/2）数据接口页面，涵盖**基础数据、行情数据、财务数据**三大类共 20 个常用接口。
 >
 > 统一调用方式：
 >
@@ -33,12 +33,14 @@
   - [11. 沪深股通十大成交股（hsgt_top10）](#11-沪深股通十大成交股hsgt_top10)
   - [12. 每日指标（daily_basic）](#12-每日指标daily_basic)
   - [13. A 股历史分钟行情（stk_mins）](#13-a-股历史分钟行情stk_mins)
+  - [14. 每日涨跌停价格（stk_limit）](#14-每日涨跌停价格stk_limit)
+  - [15. 龙虎榜每日明细（top_list）](#15-龙虎榜每日明细top_list)
 - [三、财务数据](#三财务数据)
-  - [14. 股东人数（stk_holdernumber）](#14-股东人数stk_holdernumber)
-  - [15. 利润表（income）](#15-利润表income)
-  - [16. 资产负债表（balancesheet）](#16-资产负债表balancesheet)
-  - [17. 现金流量表（cashflow）](#17-现金流量表cashflow)
-  - [18. 股东增减持（stk_holdertrade）](#18-股东增减持stk_holdertrade)
+  - [16. 股东人数（stk_holdernumber）](#16-股东人数stk_holdernumber)
+  - [17. 利润表（income）](#17-利润表income)
+  - [18. 资产负债表（balancesheet）](#18-资产负债表balancesheet)
+  - [19. 现金流量表（cashflow）](#19-现金流量表cashflow)
+  - [20. 股东增减持（stk_holdertrade）](#20-股东增减持stk_holdertrade)
 
 ---
 
@@ -665,9 +667,142 @@ df = fetch_mins('600000.SH', '1min', '2023-08-01', '2023-08-31')
 
 ---
 
+### 14. 每日涨跌停价格（stk_limit）
+
+- **接口**：`stk_limit`
+- **描述**：获取全市场（包含 A/B 股和基金）每日涨跌停价格，包括涨停价格、跌停价格等。数据自 2007-01-04 开始，每个交易日 9 点左右更新当日股票涨跌停价格。
+- **限量**：单次最多提取 5800 条记录，可循环调取，总量不限制。
+- **积分**：2000 积分可调取，单位时间内有流控，积分越高流量越大（详见官网“积分获取办法”）。
+- **官方页面**：https://tushare.pro/document/2?doc_id=183
+
+**输入参数**
+
+| 名称 | 类型 | 必选 | 描述 |
+|---|---|---|---|
+| ts_code | str | N | 股票代码 |
+| trade_date | str | N | 交易日期（YYYYMMDD） |
+| start_date | str | N | 开始日期（YYYYMMDD） |
+| end_date | str | N | 结束日期（YYYYMMDD） |
+
+**输出参数**
+
+| 名称 | 类型 | 默认显示 | 描述 |
+|---|---|---|---|
+| trade_date | str | Y | 交易日期 |
+| ts_code | str | Y | TS 股票代码 |
+| pre_close | float | N | 昨日收盘价 |
+| up_limit | float | Y | 涨停价 |
+| down_limit | float | Y | 跌停价 |
+| asset_type | str | N | 类型（STK） |
+| exchange | str | N | 交易所：SSE/SZSE/BSE |
+
+**接口示例**
+
+```python
+pro = ts.pro_api()
+
+# 获取单日全部股票涨跌停价格
+df = pro.stk_limit(trade_date='20190625')
+
+# 获取单个股票指定区间数据
+df = pro.stk_limit(ts_code='002149.SZ', start_date='20190115', end_date='20190615')
+```
+
+**数据样例**
+
+```
+ trade_date ts_code up_limit down_limit
+0  20190625 000001.SZ  15.06  12.32
+1  20190625 000002.SZ  30.94  25.32
+2  20190625 000004.SZ  25.15  20.57
+3  20190625 000005.SZ   3.49   2.85
+4  20190625 000006.SZ   6.14   5.02
+5  20190625 000007.SZ   7.74   6.34
+6  20190625 000008.SZ   4.28   3.50
+7  20190625 000009.SZ   6.36   5.20
+8  20190625 000010.SZ   3.51   3.17
+9  20190625 000011.SZ  10.58   8.66
+
+```
+
+### 15. 龙虎榜每日明细（top_list）
+
+- **接口**：`top_list`
+- **描述**：龙虎榜每日交易明细，包括收盘价、涨跌幅、换手率、龙虎榜买卖金额、净买额及其占比、上榜理由等。
+- **数据历史**：2005 年至今。
+- **限量**：单次请求最大返回 10000 行数据，可通过参数循环获取全部历史。
+- **积分**：至少 2000 积分可调取（详见官网“积分获取办法”）。
+- **官方页面**：https://tushare.pro/document/2?doc_id=106
+
+**输入参数**
+
+| 名称 | 类型 | 必选 | 描述 |
+|---|---|---|---|
+| trade_date | str | Y | 交易日期（YYYYMMDD） |
+| ts_code | str | N | 股票代码 |
+
+**输出参数**
+
+| 名称 | 类型 | 默认显示 | 描述 |
+|---|---|---|---|
+| trade_date | str | Y | 交易日期 |
+| ts_code | str | Y | TS 代码 |
+| name | str | Y | 名称 |
+| close | float | Y | 收盘价 |
+| pct_change | float | Y | 涨跌幅 |
+| turnover_rate | float | Y | 换手率 |
+| amount | float | Y | 总成交额 |
+| l_sell | float | Y | 龙虎榜卖出额 |
+| l_buy | float | Y | 龙虎榜买入额 |
+| l_amount | float | Y | 龙虎榜成交额 |
+| net_amount | float | Y | 龙虎榜净买入额 |
+| net_rate | float | Y | 龙虎榜净买额占比 |
+| amount_rate | float | Y | 龙虎榜成交额占比 |
+| float_values | float | Y | 当日流通市值 |
+| reason | str | Y | 上榜理由 |
+
+**接口示例**
+
+```python
+pro = ts.pro_api()
+
+# 按交易日获取当日全部龙虎榜数据
+df = pro.top_list(trade_date='20180928')
+
+# 等价写法：指定股票代码
+df = pro.query('top_list', trade_date='20180928', ts_code='002219.SZ')
+```
+
+**数据样例**
+
+```
+  trade_date   ts_code   name   close  pct_change  turnover_rate       amount
+0   20180928  000007.SZ  全新好   7.830    -10.0000           0.24   13736952.0
+1   20180928  000017.SZ  深中华A  4.660      9.9057           7.44  101054192.0
+2   20180928  000505.SZ  京粮控股  5.750      9.9426           3.61   74555564.0
+3   20180928  000566.SZ  海南海药  6.120     10.0719           2.51  165464131.0
+4   20180928  000593.SZ  大通燃气  7.990     -8.0552          13.37  307769383.0
+5   20180928  000971.SZ  高升控股  3.990     -9.9323           0.94   22255422.0
+6   20180928  002219.SZ  恒康医疗  4.360     10.1010           7.11  550236631.0
+7   20180928  002333.SZ  罗普斯金  9.500     -9.9526           0.24   10943050.0
+8   20180928  002445.SZ  中南文化  3.140     -6.5476          11.66  477766761.0
+9   20180928  002813.SZ  路畅科技 25.500     10.0086          18.48  138607013.0
+```
+
+金额与占比类字段（`l_sell`、`l_buy`、`l_amount`、`net_amount`、`net_rate`、`amount_rate`、`float_values`）及 `reason` 上榜理由样例：
+
+```
+ net_amount  net_rate  amount_rate  float_values  reason
+0 -4665897.0    -33.97       166.03  2.419063e+09  日跌幅偏离值达到7%的前五只证券
+1 21031560.0     20.81        35.32  1.411891e+09  日涨幅偏离值达到7%的前五只证券
+2 12887310.0     17.29        40.21  2.072708e+09  日涨幅偏离值达到7%的前五只证券
+```
+
+---
+
 ## 三、财务数据
 
-### 14. 股东人数（stk_holdernumber）
+### 16. 股东人数（stk_holdernumber）
 
 - **接口**：`stk_holdernumber`
 - **描述**：获取上市公司股东户数数据，数据不定期公布。
@@ -704,7 +839,7 @@ df = pro.stk_holdernumber(ts_code='300199.SZ',
 
 ---
 
-### 15. 利润表（income）
+### 17. 利润表（income）
 
 - **接口**：`income`
 - **描述**：获取上市公司财务利润表数据。
@@ -857,7 +992,7 @@ df = pro.income_vip(period='20181231',
 
 ---
 
-### 16. 资产负债表（balancesheet）
+### 18. 资产负债表（balancesheet）
 
 - **接口**：`balancesheet`
 - **描述**：获取上市公司资产负债表。
@@ -1073,7 +1208,7 @@ df2 = pro.balancesheet_vip(period='20181231',
 
 ---
 
-### 17. 现金流量表（cashflow）
+### 19. 现金流量表（cashflow）
 
 - **接口**：`cashflow`
 - **描述**：获取上市公司现金流量表。
@@ -1228,7 +1363,7 @@ df2 = pro.cashflow_vip(period='20181231', fields='')
 
 ---
 
-### 18. 股东增减持（stk_holdertrade）
+### 20. 股东增减持（stk_holdertrade）
 
 - **接口**：`stk_holdertrade`
 - **描述**：获取上市公司增减持数据，了解重要股东近期及历史上的股份增减变化。
@@ -1297,6 +1432,8 @@ df = pro.stk_holdertrade(ann_date='20190426', trade_type='IN')
 | 行情数据 | 沪深股通十大成交股 | hsgt_top10 | — |
 | 行情数据 | 每日指标 | daily_basic | 2000 |
 | 行情数据 | A 股历史分钟行情 | stk_mins | 单独开通权限 |
+| 行情数据 | 每日涨跌停价格 | stk_limit | 2000 |
+| 行情数据 | 龙虎榜每日明细 | top_list | 2000 |
 | 财务数据 | 股东人数 | stk_holdernumber | 2000 |
 | 财务数据 | 利润表 | income / income_vip | 2000 / 5000 |
 | 财务数据 | 资产负债表 | balancesheet / balancesheet_vip | 2000 / 5000 |
