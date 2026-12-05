@@ -2,15 +2,13 @@ import sys
 
 import typer
 
-app = typer.Typer(help="A股量化选股与回测系统", no_args_is_help=True)
+app = typer.Typer(help="A股量化选股系统", no_args_is_help=True)
 data_app = typer.Typer(help="数据管理", no_args_is_help=True)
 hits_app = typer.Typer(help="策略历史命中", no_args_is_help=True)
 limit_app = typer.Typer(help="涨跌停股", no_args_is_help=True)
-bot_app = typer.Typer(help="飞书问数机器人", no_args_is_help=True)
 app.add_typer(data_app, name="data")
 app.add_typer(hits_app, name="hits")
 app.add_typer(limit_app, name="limit")
-app.add_typer(bot_app, name="bot")
 
 
 def _ensure_utf8_output() -> None:
@@ -314,111 +312,3 @@ def select(
     typer.echo(result.to_string(index=False))
     path = report.save_selection(result, target, strategy)
     typer.echo(f"已保存：{path}")
-
-
-@app.command("backtest")
-def backtest_cmd(
-    strategy: str = typer.Option(..., "--strategy", "-s", help="策略名"),
-    start: str = typer.Option(..., "--start", help="开始日期"),
-    end: str = typer.Option(..., "--end", help="结束日期"),
-    config: str = typer.Option("configs/backtest/default.yaml", "--config",
-                               help="回测参数 YAML"),
-    top: int = typer.Option(None, "--top", "-n",
-                            help="持仓数量，0 表示全部信号股（覆盖配置）"),
-) -> None:
-    """按策略回测并生成报告。"""
-    from pathlib import Path
-
-    import yaml
-
-    from quant.engine import backtest as bt
-    from quant.engine import loader, report
-    from quant.engine.metrics import compute_metrics
-    from quant.engine.rules import FeeConfig
-    from quant.strategies.base import get_strategy, load_strategy_config
-    from quant.utils.dates import to_yyyymmdd
-    from quant.utils.logging import setup_logging
-
-    setup_logging()
-    start_date, end_date = to_yyyymmdd(start), to_yyyymmdd(end)
-
-    strategy_params: dict = {}
-    strategy_config = Path("configs/strategies") / f"{strategy}.yaml"
-    if strategy_config.exists():
-        _, strategy_params = load_strategy_config(strategy_config)
-    strat = get_strategy(strategy, **strategy_params)
-
-    raw: dict = {}
-    config_path = Path(config)
-    if config_path.exists():
-        raw = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
-    raw.update(start=start_date, end=end_date, warmup_days=strat.warmup_days)
-    if top is not None:
-        raw["top_n"] = top if top > 0 else None
-    if isinstance(raw.get("fees"), dict):
-        raw["fees"] = FeeConfig(**raw["fees"])
-    backtest_config = bt.BacktestConfig(**raw)
-
-    market = loader.load_market_data(
-        backtest_config.start, backtest_config.end,
-        warmup_days=strat.warmup_days,
-        filters=bt.filters_from_config(backtest_config), ensure=True)
-    try:
-        benchmark = loader.load_benchmark(backtest_config.benchmark,
-                                          backtest_config.start, backtest_config.end)
-    except (ValueError, FileNotFoundError) as exc:
-        typer.echo(f"提示：{exc}，将跳过基准对比")
-        benchmark = None
-
-    result = bt.run_backtest(strat, backtest_config, market=market, benchmark=benchmark)
-    metric_values = compute_metrics(result.equity, result.trades,
-                                    backtest_config.risk_free_rate)
-    folder = report.save_backtest(result, metric_values)
-
-    if result.trades.empty:
-        typer.echo("回测区间内没有成交")
-    else:
-        typer.echo(f"成交笔数：{len(result.trades)}")
-    typer.echo("指标：")
-    for key, value in metric_values.items():
-        typer.echo(f"  {key}: {value:.4f}" if isinstance(value, float) else f"  {key}: {value}")
-    typer.echo(f"报告目录：{folder}")
-
-
-@bot_app.command("serve")
-def bot_serve() -> None:
-    """启动飞书长连接问数机器人（前台常驻，Ctrl+C 退出）。"""
-    from quant.bot import feishu
-    from quant.utils.logging import setup_logging
-
-    setup_logging()
-    try:
-        feishu.run_bot()
-    except ValueError as exc:
-        typer.echo(str(exc))
-        raise typer.Exit(code=1) from exc
-
-
-@bot_app.command("ask")
-def bot_ask(question: str = typer.Argument(..., help="自然语言问题")) -> None:
-    """本地跑一遍问答链路（不连飞书），打印回答与 SQL。"""
-    from quant.bot import qa
-    from quant.bot.llm import DeepSeekClient
-    from quant.bot.runner import run_readonly
-    from quant.config import get_settings
-    from quant.utils.logging import setup_logging
-
-    setup_logging()
-    settings = get_settings()
-    if not settings.deepseek_api_key:
-        typer.echo("未配置 DEEPSEEK_API_KEY（.env）")
-        raise typer.Exit(code=1)
-    llm = DeepSeekClient(settings.deepseek_api_key, settings.deepseek_base_url,
-                         settings.deepseek_model)
-    result = qa.answer(question, llm, run_readonly)
-    typer.echo(result.text)
-    if result.sql:
-        typer.echo(f"\nSQL：{result.sql}")
-    typer.echo(f"返回 {result.row_count} 行（{'成功' if result.ok else '失败'}）")
-    if not result.ok:
-        raise typer.Exit(code=1)

@@ -24,14 +24,13 @@ def test_tushare_fetch_trade_cal():
     assert not df.empty
 
 
-def test_daily_ingest_then_select_and_backtest_smoke():
-    """gated 冒烟：入库最近 3 个交易日 daily，再程序化跑选股与回测。
+def test_daily_ingest_then_select_smoke():
+    """gated 冒烟：入库最近 3 个交易日 daily，再程序化跑选股。
 
     手动命令：$env:RUN_INTEGRATION=1; uv run pytest -m integration
     真实数据经 MySQL -> parquet -> loader，覆盖 Decimal 行情路径。
     """
     from quant.data import cache, db, ingest
-    from quant.engine import backtest as bt
     from quant.engine import loader, selection
     from quant.strategies.base import get_strategy
 
@@ -66,13 +65,3 @@ def test_daily_ingest_then_select_and_backtest_smoke():
     picked = selection.run_selection(strategy, target, top_n=5, market=market)
     assert list(picked.columns) == ["rank", "ts_code", "name", "trade_date",
                                     "close", "raw_close", "amount", "score"]
-
-    config = bt.BacktestConfig(start=dates[0], end=dates[-1],
-                               initial_cash=100_000.0, rebalance="daily",
-                               top_n=3, min_list_days=0)
-    history = loader.load_market_data(
-        config.start, config.end, warmup_days=strategy.warmup_days,
-        filters=bt.filters_from_config(config))
-    result = bt.run_backtest(strategy, config, market=history)
-    assert result.equity["trade_date"].tolist() == dates
-    assert (result.equity["cash"] >= 0).all()

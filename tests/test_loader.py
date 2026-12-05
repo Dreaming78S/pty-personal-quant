@@ -165,30 +165,6 @@ def test_build_market_handles_missing_adj_factor_for_decimal_input():
     assert row["close"] == 10.0   # 缺失因子按 1.0 处理，不抛 Decimal 混算错误
 
 
-def test_backtest_executes_on_decimal_built_market():
-    from quant.engine import backtest as bt
-    from quant.engine.rules import FeeConfig
-    from quant.strategies.base import EmptyParams, Strategy
-
-    class AlwaysBuy(Strategy):
-        Params = EmptyParams
-
-        def generate_signals(self, bars):
-            return pd.Series(True, index=bars.index)
-
-    market = loader.build_market(*_decimal_frames(), UniverseFilters(min_list_days=0))
-    config = bt.BacktestConfig(
-        start="20240101", end="20240103", initial_cash=100_000.0,
-        rebalance="daily", top_n=1, min_list_days=0,
-        fees=FeeConfig(commission_rate=0.0, min_commission=0.0,
-                       stamp_tax_rate=0.0, transfer_fee_rate=0.0,
-                       slippage=0.0))
-    result = bt.run_backtest(AlwaysBuy(), config, market=market)
-
-    assert not result.trades.empty
-    assert (result.equity["cash"] >= 0).all()
-
-
 def test_resolve_trade_date_caps_at_today(monkeypatch):
     today = datetime.date.today().strftime("%Y%m%d")
     cal = pd.DataFrame({
