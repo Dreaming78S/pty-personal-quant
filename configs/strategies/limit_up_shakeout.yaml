@@ -2,4 +2,4 @@ strategy: limit_up_shakeout
 
 # 昨日涨停使用 stk_limit.up_limit 交易所精确价判定（不再使用 9.5% 涨幅阈值）。
 params:
-  vol_ratio: 1.0
+  vol_ratio: 1.5
