@@ -38,7 +38,7 @@ def _chdir_to_project_root() -> None:
 
 @data_app.command("init-db")
 def data_init_db() -> None:
-    """在 MySQL 中创建全部数据表（含 hit_<策略> 与涨跌停派生表）并补齐已有表的缺失列（幂等）。"""
+    """在 MySQL 中创建全部数据表（含 hit_<策略> 与涨跌停派生表）并对已有表执行结构迁移（幂等）。"""
     from quant.data import schemas
 
     names = (schemas.create_all() + schemas.create_hit_tables()
@@ -46,7 +46,7 @@ def data_init_db() -> None:
     typer.echo(f"已创建/确认 {len(names)} 张表：{', '.join(names)}")
     migrated = schemas.migrate() + schemas.migrate_hit_columns()
     if migrated:
-        typer.echo(f"已补齐 {len(migrated)} 个字段：{', '.join(migrated)}")
+        typer.echo(f"已执行 {len(migrated)} 项结构变更：{', '.join(migrated)}")
 
 
 @data_app.command("update")

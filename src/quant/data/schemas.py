@@ -368,11 +368,9 @@ LIMIT_UP_SHAKEOUT_HIT_COLUMNS: tuple[str, ...] = (
     # 信号日
     "close", "raw_close", "close_retreat_pct", "change_pct",
     "high_open_pct", "turnover_rate", "signal_day_amt",
-    "ma5", "ma5_turn_up", "ma10", "ma10_turn_up",
-    "ma24", "ma24_turn_up",
     # 涨停日
     "limit_up_day_amt", "limit_up_day_turnover_rate",
-    "limit_up_day_body_gain_pct", "limit_up_board_seq",
+    "limit_up_day_body_gain_pct",
     # 信号日与涨停日的关系
     "volume_ratio", "amount_ratio", "low_break_pre_close_pct",
     # 元数据
@@ -453,16 +451,9 @@ CREATE TABLE IF NOT EXISTS `hit_limit_up_shakeout` (
   high_open_pct DECIMAL(16,6) COMMENT '信号日高开幅度(%),按raw_open/raw_pre_close计算',
   turnover_rate DECIMAL(16,6) COMMENT '信号日换手率(%)',
   signal_day_amt DECIMAL(20,4) COMMENT '信号日成交额(亿元)',
-  ma5 DECIMAL(16,6) COMMENT '5日均价(后复权)',
-  ma5_turn_up TINYINT NOT NULL DEFAULT 0 COMMENT 'MA5是否向上(1是/0否)',
-  ma10 DECIMAL(16,6) COMMENT '10日均价(后复权)',
-  ma10_turn_up TINYINT NOT NULL DEFAULT 0 COMMENT 'MA10是否向上(1是/0否)',
-  ma24 DECIMAL(16,6) COMMENT '24日均价(后复权)',
-  ma24_turn_up TINYINT NOT NULL DEFAULT 0 COMMENT 'MA24是否向上(1是/0否)',
   limit_up_day_amt DECIMAL(20,4) COMMENT '涨停日成交额(亿元)',
   limit_up_day_turnover_rate DECIMAL(16,6) COMMENT '涨停日换手率(%)',
   limit_up_day_body_gain_pct DECIMAL(16,6) COMMENT '涨停日实体涨幅(%),(close-open)/open',
-  limit_up_board_seq INT NOT NULL DEFAULT 0 COMMENT '截至涨停日的连续涨停板数(首板=1)',
   volume_ratio DECIMAL(16,6) COMMENT '信号日量/涨停日量(成交量倍数)',
   amount_ratio DECIMAL(16,6) COMMENT '信号日成交额/涨停日成交额(成交额倍数)',
   low_break_pre_close_pct DECIMAL(16,6) COMMENT '信号日最低价刺破昨收幅度(%),未刺破记0;除权日按交易所除权后昨收',
@@ -647,6 +638,19 @@ CONDITIONAL_MIGRATIONS: list[tuple[str, str, list[str]]] = [
 ]
 
 
+# 已有表删除废弃列用（幂等：表或列不存在时跳过；全量重建等所有
+# init-db 调用方都会走到，删列后记得同步 DDL、列元组、策略明细与文档）。
+COLUMN_DROPS: list[tuple[str, str]] = [
+    ("hit_limit_up_shakeout", "ma5"),
+    ("hit_limit_up_shakeout", "ma5_turn_up"),
+    ("hit_limit_up_shakeout", "ma10"),
+    ("hit_limit_up_shakeout", "ma10_turn_up"),
+    ("hit_limit_up_shakeout", "ma24"),
+    ("hit_limit_up_shakeout", "ma24_turn_up"),
+    ("hit_limit_up_shakeout", "limit_up_board_seq"),
+]
+
+
 def _column_length(df) -> int | None:
     if df.empty or "CHARACTER_MAXIMUM_LENGTH" not in df.columns:
         return None
@@ -667,7 +671,7 @@ def _table_exists(table: str) -> bool:
 
 
 def migrate() -> list[str]:
-    """对已存在的表补齐缺失列、加宽过窄的列并执行条件迁移（幂等）。表不存在（如全新库）时跳过，返回实际执行的 <表>.<列> 列表。"""
+    """对已存在的表补齐缺失列、加宽过窄的列、执行条件迁移并删除废弃列（幂等）。表不存在（如全新库）时跳过，返回实际执行的 <表>.<列> 列表。"""
     applied = []
     for table, column, sql in MIGRATIONS:
         if not _table_exists(table):
@@ -708,6 +712,18 @@ def migrate() -> list[str]:
         for sql in statements:
             db.execute(sql)
         applied.append(f"{table}.pk")
+    for table, column in COLUMN_DROPS:
+        if not _table_exists(table):
+            continue
+        df = db.read_df(
+            "SELECT COLUMN_NAME FROM information_schema.COLUMNS "
+            "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = %s AND COLUMN_NAME = %s",
+            (table, column),
+        )
+        if df.empty:
+            continue
+        db.execute(f"ALTER TABLE `{table}` DROP COLUMN `{column}`")
+        applied.append(f"{table}.{column}")
     return applied
 
 

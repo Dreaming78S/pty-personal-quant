@@ -133,7 +133,7 @@ def test_limit_up_shakeout_defaults_and_warmup():
     s = get_strategy("limit_up_shakeout")
     assert s.p.vol_ratio == 2.0
     assert not hasattr(s.p, "limit_pct")
-    assert s.warmup_days == 25
+    assert s.warmup_days == 3
 
 
 def test_limit_up_shakeout_uses_exchange_up_limit_not_pct_threshold():
@@ -165,7 +165,7 @@ def test_limit_up_shakeout_signal_still_fires_at_exact_up_limit():
     assert list(signals) == [False, False, True]
 
 
-def _detail_bars(two_boards=False):
+def _detail_bars():
     n = 25
     raw_close = [10.0] * n
     close = [10.0] * n
@@ -190,17 +190,6 @@ def _detail_bars(two_boards=False):
     vols[24] = 300.0       # 3 倍量
     amount[24] = 3e5
 
-    if two_boards:
-        # 22、23 连续两天涨停；信号日 24 的昨收随之上移。
-        raw_close[22] = 11.0
-        raw_open[22] = 10.8
-        raw_close[23] = 12.1
-        raw_open[23] = 11.8
-        raw_close[24] = 12.3
-        raw_open[24] = 12.6
-        raw_low[24] = 11.5
-        close[22] = 18.0
-        open_[22] = 17.6
     raw_pre = [float("nan")] + raw_close[:-1]
 
     return make_bars(raw_close, open_, close, low, vols, raw_pre,
@@ -229,10 +218,11 @@ def test_limit_up_shakeout_hit_details_percent_and_raw_price_contracts():
     assert details["amount_ratio"] == pytest.approx(1.5)
     assert details["volume_ratio"] == pytest.approx(3.0)
     assert details["limit_up_day_turnover_rate"] == pytest.approx(1.2)
-    assert details["limit_up_board_seq"] == 1
     assert details["market_capitalization"] == pytest.approx(80.0)
-    assert details["ma5_turn_up"] in (0, 1)
-    assert details["ma24_turn_up"] in (0, 1)
+    # ma5/ma10/ma24 及连板数已从命中明细移除，不得再输出。
+    for col in ("ma5", "ma5_turn_up", "ma10", "ma10_turn_up",
+                "ma24", "ma24_turn_up", "limit_up_board_seq"):
+        assert col not in details.index
 
 
 def test_limit_up_shakeout_low_break_uses_ex_rights_pre_close():
@@ -247,13 +237,13 @@ def test_limit_up_shakeout_low_break_uses_ex_rights_pre_close():
     assert details.iloc[-1]["low_break_pre_close_pct"] == pytest.approx(5.0)
 
 
-def test_limit_up_shakeout_hit_details_counts_consecutive_boards():
+def test_limit_up_shakeout_signal_needs_only_yesterday_limit_up():
+    """删掉连板数后策略不再实现 prepare：信号只依赖昨日涨停/放量/支撑。"""
     s = get_strategy("limit_up_shakeout")
-    bars = _detail_bars(two_boards=True)
+    bars = _detail_bars()
+
     prepared = s.prepare(bars)
+
+    assert prepared is bars  # 基类默认原样返回，无面板拷贝
     signal = s.generate_signals(prepared)
     assert bool(signal.iloc[-1]) is True
-
-    details = s.hit_details(prepared, signal).iloc[-1]
-
-    assert details["limit_up_board_seq"] == 2

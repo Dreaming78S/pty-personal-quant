@@ -146,8 +146,18 @@ def test_conditional_migrations_define_suspend_pk():
     ]
 
 
+def _hit_table_absent(sql, params=None):
+    """COLUMN_DROPS 探测一律回答“表/列不存在”，让既有用例聚焦各自迁移分支。"""
+    if params and params[0] == "hit_limit_up_shakeout":
+        return pd.DataFrame()
+    return None
+
+
 def _read_df_for_suspend_pk(count, table_exists=True):
     def read_df(sql, params=None):
+        absent = _hit_table_absent(sql, params)
+        if absent is not None:
+            return absent
         if "information_schema.TABLES" in sql:
             if table_exists:
                 return pd.DataFrame({"TABLE_NAME": [params[0]]})
@@ -236,6 +246,9 @@ def test_widenings_cover_all_expected_columns():
 
 def _read_df_for_widening(table, column, length, column_absent=False):
     def read_df(sql, params=None):
+        absent = _hit_table_absent(sql, params)
+        if absent is not None:
+            return absent
         if "information_schema.STATISTICS" in sql:
             return pd.DataFrame({"COUNT(*)": [1]})
         if "CHARACTER_MAXIMUM_LENGTH" in sql:
@@ -329,6 +342,9 @@ def test_migrate_skips_existing_column(monkeypatch):
     executed = []
 
     def read_df(sql, params=None):
+        absent = _hit_table_absent(sql, params)
+        if absent is not None:
+            return absent
         applied = _read_df_with_suspend_pk_applied(sql, params)
         if applied is not None:
             return applied
@@ -361,6 +377,56 @@ def test_migrate_adds_missing_column(monkeypatch):
     assert len(executed) == 1
     assert "ADD COLUMN `limit_status`" in executed[0]
     assert "AFTER `circ_mv`" in executed[0]
+
+
+def test_migrate_drops_deprecated_columns(monkeypatch):
+    executed = []
+
+    def read_df(sql, params=None):
+        if "information_schema.TABLES" in sql:
+            return pd.DataFrame({"TABLE_NAME": [params[0]]})
+        if "information_schema.STATISTICS" in sql:
+            return pd.DataFrame({"COUNT(*)": [1]})
+        if params and params[0] == "hit_limit_up_shakeout":
+            return pd.DataFrame({"COLUMN_NAME": [params[1]]})
+        if "CHARACTER_MAXIMUM_LENGTH" in sql:
+            return pd.DataFrame({"CHARACTER_MAXIMUM_LENGTH": [255]})
+        return pd.DataFrame({"COLUMN_NAME": ["limit_status"]})
+
+    monkeypatch.setattr(schemas.db, "read_df", read_df)
+    monkeypatch.setattr(schemas.db, "execute",
+                        lambda sql, params=None: executed.append(sql))
+
+    expected = [f"hit_limit_up_shakeout.{col}" for col in (
+        "ma5", "ma5_turn_up", "ma10", "ma10_turn_up",
+        "ma24", "ma24_turn_up", "limit_up_board_seq")]
+    assert schemas.migrate() == expected
+    assert executed == [
+        f"ALTER TABLE `hit_limit_up_shakeout` DROP COLUMN `{col}`"
+        for col in ("ma5", "ma5_turn_up", "ma10", "ma10_turn_up",
+                    "ma24", "ma24_turn_up", "limit_up_board_seq")]
+
+
+def test_migrate_skips_drop_when_column_absent(monkeypatch):
+    executed = []
+
+    def read_df(sql, params=None):
+        if "information_schema.TABLES" in sql:
+            return pd.DataFrame({"TABLE_NAME": [params[0]]})
+        if "information_schema.STATISTICS" in sql:
+            return pd.DataFrame({"COUNT(*)": [1]})
+        if params and params[0] == "hit_limit_up_shakeout":
+            return pd.DataFrame()
+        if "CHARACTER_MAXIMUM_LENGTH" in sql:
+            return pd.DataFrame({"CHARACTER_MAXIMUM_LENGTH": [255]})
+        return pd.DataFrame({"COLUMN_NAME": ["limit_status"]})
+
+    monkeypatch.setattr(schemas.db, "read_df", read_df)
+    monkeypatch.setattr(schemas.db, "execute",
+                        lambda sql, params=None: executed.append(sql))
+
+    assert schemas.migrate() == []
+    assert executed == []
 
 
 def test_hit_tables_cover_all_strategies():
@@ -456,20 +522,23 @@ def test_limit_up_shakeout_hit_table_columns_and_ddl():
         "market_capitalization",
         "close", "raw_close", "close_retreat_pct", "change_pct",
         "high_open_pct", "turnover_rate", "signal_day_amt",
-        "ma5", "ma5_turn_up", "ma10", "ma10_turn_up",
-        "ma24", "ma24_turn_up",
         "limit_up_day_amt", "limit_up_day_turnover_rate",
-        "limit_up_day_body_gain_pct", "limit_up_board_seq",
+        "limit_up_day_body_gain_pct",
         "volume_ratio", "amount_ratio", "low_break_pre_close_pct",
         "params",
     )
     assert "PRIMARY KEY (ts_code, trade_date)" in spec.ddl
     assert "KEY idx_trade_date (trade_date)" in spec.ddl
     assert "signal_day_amt DECIMAL" in spec.ddl
-    assert "limit_up_board_seq INT" in spec.ddl
     assert "amount_ratio DECIMAL" in spec.ddl
     assert "score" not in spec.columns
     assert "prev_hit" not in spec.columns
+    # 已删除字段：列元组、DDL 与废弃列迁移三处对齐。
+    for col in ("ma5", "ma5_turn_up", "ma10", "ma10_turn_up",
+                "ma24", "ma24_turn_up", "limit_up_board_seq"):
+        assert col not in spec.columns
+        assert f"`{col}`" not in spec.ddl
+        assert ("hit_limit_up_shakeout", col) in schemas.COLUMN_DROPS
 
 
 def test_new_hit_tables_default_to_generic_columns():
