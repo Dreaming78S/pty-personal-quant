@@ -21,6 +21,10 @@ _WINDOWS = (3, 5, 10)
 DEFAULT_FILTERS = UniverseFilters(allowed_boards=("main",))
 STRATEGY_CONFIG_DIR = Path("configs/strategies")
 
+# 有界回看的额外缓冲：防止个别策略 warmup_days 声明偏小时
+# 面板起点切入窗口内部（等效性要求 warmup >= 所有策略窗口）。
+PANEL_WARMUP_MARGIN = 20
+
 
 def hit_task_name(strategy: str) -> str:
     return f"hit_{strategy}"
@@ -67,10 +71,12 @@ def _hit_detail(strategy_name: str, strategy, market: pd.DataFrame) -> pd.DataFr
     custom = tuple(columns) != schemas.HIT_COLUMNS
 
     signals = selection.compute_signals_with_details(strategy, market)
-    eligible = loader.eligibility_mask(market, DEFAULT_FILTERS)
-    base = market.loc[eligible, ["ts_code", "trade_date", "close",
-                                 "raw_close", "amount"]].copy()
     candidates = signals[signals["signal"]]
+    del signals  # 全量信号帧只用来筛命中，先释放再建 base，避免千万行双份共存
+    eligible = loader.eligibility_mask(market, DEFAULT_FILTERS)
+    # pandas 3 CoW 下行筛选已物化为独立帧，无需再 .copy()（旧写法会整表再拷一份）
+    base = market.loc[eligible, ["ts_code", "trade_date", "close",
+                                "raw_close", "amount"]]
 
     if custom:
         extra_cols = [c for c in columns if c not in _HIT_BASE_COLUMNS]
@@ -162,11 +168,15 @@ def fill_hits(strategy: str = "all", from_date: str | None = None,
     bounds = [d for _, _, _, dates in plans for d in (dates[:1] + dates[-1:])]
     market: pd.DataFrame | None = None
     if bounds:
-        # 行窗口指标依赖累计行数：一律加载完整历史，保证结果与水位线/面板无关；
-        # ensure=True 先从 MySQL 刷新本地缓存，避免当天行情未同步时静默漏记
+        # 有界回看：各策略窗口都有界（当前最长 rps_breakout 121 日），面板
+        # 从窗口起点向前加载 max(warmup_days)+缓冲 即可，结果与全历史加载
+        # 完全一致；from-date 起点很早时会钳到数据起点，与旧行为等价。
+        # 千万行全历史面板曾是 17:30 任务 OOM 的主因。
+        # ensure=True 先从 MySQL 刷新本地缓存，避免当天行情未同步时静默漏记。
+        warmup = max((strat.warmup_days for _, strat in strategies),
+                     default=0) + PANEL_WARMUP_MARGIN
         market = loader.load_market_data(
-            min(bounds), max(bounds),
-            warmup_days=loader.history_warmup_days(min(bounds)), ensure=True)
+            min(bounds), max(bounds), warmup_days=warmup, ensure=True)
         market["trade_date"] = market["trade_date"].astype(str)
 
     rank_of = {d: i for i, d in enumerate(loader.open_trade_dates())}

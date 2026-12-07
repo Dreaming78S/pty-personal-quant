@@ -167,7 +167,6 @@ def _patch_fill(monkeypatch, watermark=None, dates=("20240102", "20240103"),
 
     monkeypatch.setattr(limits.db, "upsert_df", fake_upsert)
     monkeypatch.setattr(limits.loader, "resolve_trade_date", lambda date=None: latest)
-    monkeypatch.setattr(limits.loader, "history_warmup_days", lambda start: 0)
     monkeypatch.setattr(limits.loader, "open_trade_dates", lambda: DATES)
     return captured
 
@@ -246,7 +245,7 @@ def test_fill_limits_keeps_watermark_monotonic(monkeypatch):
     ]
 
 
-def test_fill_limits_loads_full_history_and_ensures_cache(monkeypatch):
+def test_fill_limits_loads_bounded_streak_panel_and_ensures_cache(monkeypatch):
     captured = _patch_fill(monkeypatch)
 
     limits.fill_limits(from_date="20240102", to_date="20240103")
@@ -254,7 +253,8 @@ def test_fill_limits_loads_full_history_and_ensures_cache(monkeypatch):
     assert len(captured["loads"]) == 1
     args, kwargs = captured["loads"][0]
     assert args == ("20240102", "20240103")
-    assert kwargs["warmup_days"] == 0
+    # 有界回看：面板只需覆盖连板数窗口，不再加载全历史
+    assert kwargs["warmup_days"] == limits.STREAK_WARMUP_DAYS
     assert kwargs["ensure"] is True
 
 

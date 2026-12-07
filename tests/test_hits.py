@@ -81,7 +81,6 @@ def patch_deps(monkeypatch, watermark=None, dates=("20240103", "20240104"),
                                         "600002.SH"],
                             "industry": ["银行", "钢铁", "电气", "地产"]}))
     monkeypatch.setattr(hits.loader, "resolve_trade_date", lambda date=None: latest)
-    monkeypatch.setattr(hits.loader, "history_warmup_days", lambda start: 123)
     monkeypatch.setattr(hits.loader, "open_trade_dates",
                         lambda: ["20240101", "20240102", "20240103",
                                  "20240104", "20240105"])
@@ -226,14 +225,15 @@ def test_fill_hits_history_counts_existing_table_rows(monkeypatch):
     assert second["hit_3d"] == 2 and second["streak"] == 3
 
 
-def test_fill_hits_loads_full_history_panel(monkeypatch):
+def test_fill_hits_loads_bounded_warmup_panel(monkeypatch):
     captured = patch_deps(monkeypatch)
 
     hits.fill_hits("hits_dummy", from_date="20240103", to_date="20240104")
 
     args, kwargs = captured["loads"][0]
     assert args == ("20240103", "20240104")
-    assert kwargs["warmup_days"] == 123
+    # 有界回看：max(各策略 warmup_days) + 缓冲，不再加载全历史
+    assert kwargs["warmup_days"] == 2 + hits.PANEL_WARMUP_MARGIN
     # 必须先刷新本地缓存：否则当天行情读不到时会静默漏记并推进水位线
     assert kwargs["ensure"] is True
 

@@ -7,6 +7,10 @@ from quant.engine import loader
 from quant.engine.loader import UniverseFilters
 
 DEFAULT_START = "20180101"
+
+# 有界回看：连板数按交易日历累计，A 股实际最长连板约 30-40 个交易日，
+# 60 日窗口 + 20 日缓冲足够；跨越面板起点的连板会从 1 重数（可接受）。
+STREAK_WARMUP_DAYS = 80
 DEFAULT_FILTERS = UniverseFilters(
     exclude_st=True,
     min_list_days=60,
@@ -162,11 +166,11 @@ def fill_limits(from_date: str | None = None,
     bounds = [d for _, _, dates in plans for d in (dates[:1] + dates[-1:])]
     frames: dict[str, pd.DataFrame] = {}
     if bounds:
-        # 连板数依赖完整历史；ensure=True 避免当天行情未同步时静默漏记
+        # 有界回看：面板只需覆盖连板数窗口——A 股最长连板约 30-40 个
+        # 交易日，80 日余量足够；ensure=True 避免当天行情未同步时静默漏记。
         market = loader.load_market_data(
             min(bounds), max(bounds),
-            warmup_days=loader.history_warmup_days(min(bounds)),
-            ensure=True)
+            warmup_days=STREAK_WARMUP_DAYS, ensure=True)
         if not market.empty:
             market["trade_date"] = market["trade_date"].astype(str)
             rank_of = {d: i for i, d in enumerate(loader.open_trade_dates())}

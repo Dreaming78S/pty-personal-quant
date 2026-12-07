@@ -166,10 +166,10 @@ def open_trade_dates() -> list[str]:
 
 
 def history_warmup_days(start: str) -> int:
-    """start 之前的可用交易日数量；用作加载完整历史的暖机参数。
+    """start 之前的可用交易日数量（工具函数）。
 
-    行窗口类指标（均线/滚动极值）在暖机行数不足时结果会随面板长短变化，
-    需要完整历史的调用方（如命中表回填）用本函数保证面板从数据起点加载。
+    生产链路（hits/limits 回填）已改为有界回看，不再使用本函数；
+    仅供仍需要“面板从数据起点加载”的调用方（如研究脚本）使用。
     """
     trade_cal = cache.load_table("trade_cal")
     _, open_dates = _date_ranks(trade_cal)
