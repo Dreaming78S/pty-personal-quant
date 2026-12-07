@@ -19,7 +19,7 @@
 | 1 | `ma_volume` | 短均线上穿长均线 + 放量 | 21 | 成交额 | `ma_short=5`, `ma_long=20`, `vol_ma=20`, `vol_ratio=1.5` |
 | 2 | `turtle_trade` | 20 日新高 + 成交额过亿 + 阳线真涨 | 21 | 流通市值 | `high_days=20`, `min_amount=1e8` |
 | 3 | `high_tight_flag` | 强动量后高位窄幅缩量整理 | 40 | 成交额 | `momentum_days=40`, `momentum_ratio=1.6`, `tight_days=10`, `tight_ratio=1.15`, `support_ratio=0.8`, `vol_base_days=20`, `vol_shrink=0.6` |
-| 4 | `limit_up_shakeout` | 昨日涨停、今日放量收阴但收盘守住昨收 | 25 | 成交额 | `vol_ratio=2.0`（YAML 1.5）；涨停用 `stk_limit.up_limit` 精确价 |
+| 4 | `limit_up_shakeout` | 昨日涨停、今日放量收阴但收盘守住昨收 | 3 | 成交额 | `vol_ratio=2.0`（YAML 1.5）；涨停用 `stk_limit.up_limit` 精确价 |
 | 5 | `uptrend_limit_down` | 上升趋势中放量跌停（错杀） | 61 | 成交额 | `ma_short=20`, `ma_long=60`, `limit_pct=0.095`, `vol_ma=20`, `vol_ratio=2.0` |
 | 6 | `rps_breakout` | 120 日 RPS≥90 且接近 120 日高点 | 121 | RPS 值 | `window=120`, `rps_threshold=90`, `high_ratio=0.9`, `high_min_bars=60` |
 | 7 | `rise_shrink_pullback` | 近 M 日涨超 X% 后缩量阴线回调 | 11 | 成交额 | `rise_days=10`, `rise_pct=25.0`, `pullback_days=3`, `min_bearish=2`, `vol_shrink=0.80`, `bearish_mode=close_below_open` |
@@ -146,12 +146,11 @@
 
 ### 说明
 
-- 暖机 = 25（信号本身只需 3 根 K 线；命中明细需要 MA24，额外保留一天）。
+- 暖机 = 3（信号与命中明细都只需 T-1 与 T 两根 K 线，留一根余量）。
 - 排序：信号日成交额（`signal_day_amt`，亿元）降序；命中表 `rank` 同口径。
 - 涨停用真实价，但基准是交易所除权后的昨收 `raw_pre_close`，不是前一日原始收盘；收阴与收盘支撑用后复权价。这样除权缺口不会制造假涨停，也不会漏掉除权日的真涨停。
 - 收阴要求 `close < open`、支撑要求 `close >= close(T-1)`，因此命中日实际是跳空高开后回落收阴、但收盘仍守住昨收的"假阴真阳"形态；盘中最低价不做限制。
 - 命中表 `hit_limit_up_shakeout` 为专用表，不使用通用表的 `score/prev_hit/hit_3d/hit_5d/hit_10d/streak` 历史列，也没有 `amount`（成交额改用 `signal_day_amt`，单位亿元）。
-- `limit_up_board_seq` 使用与本策略相同的 `stk_limit.up_limit` 精确价判定；受数据起点限制，2018 年初的连板数可能从 1 重新开始。`ma5/ma24` 在数据起点附近或长期停牌后可能为 NULL，属于暖机不足。
 
 ### 命中表专用列
 
@@ -166,12 +165,9 @@
 | `high_open_pct` | 信号日高开幅度（%）：`(raw_open/raw_pre_close-1)*100` |
 | `turnover_rate` | 信号日换手率（%） |
 | `signal_day_amt` | 信号日成交额（亿元） |
-| `ma5` / `ma10` / `ma24` | 后复权收盘的 5/10/24 日均价 |
-| `ma5_turn_up` / `ma10_turn_up` / `ma24_turn_up` | 当日均线是否高于前一日（1 是 / 0 否） |
 | `limit_up_day_amt` | 涨停日成交额（亿元） |
 | `limit_up_day_turnover_rate` | 涨停日换手率（%） |
 | `limit_up_day_body_gain_pct` | 涨停日实体涨幅（%）：`(close-open)/open*100` |
-| `limit_up_board_seq` | 截至涨停日的连续涨停板数（首板=1；断板/停牌中断后重新从 1 开始） |
 | `volume_ratio` | 信号日成交量 / 涨停日成交量（量比倍数） |
 | `amount_ratio` | 信号日成交额 / 涨停日成交额（额比倍数，用户原口径的“量比”） |
 | `low_break_pre_close_pct` | 信号日最低价刺破昨收的幅度（%）：`max(0,(raw_pre_close-raw_low)/raw_pre_close*100)`；正常交易日昨收即涨停日收盘，除权日使用交易所除权后昨收 |

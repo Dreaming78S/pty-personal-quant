@@ -18,10 +18,12 @@
 - `quant` 命令 -> `src/quant/cli.py:app`。CLI 会切换到仓库根目录，因此 `.env` 和 `configs/*` 能正确解析。直接调用库函数时也必须在仓库根目录运行。
 - Tushare -> MySQL（数据真源）-> `data_cache/` 下的 Parquet 镜像（`QUANT_CACHE_DIR` 可覆盖）-> `engine/loader.py` -> 策略/选股。
 - `quant data update` 只写 MySQL。以下命令会通过 `ensure_all` / `ensure=True` 刷新镜像：`select`、`hits update`、`limit update`。`data status`、`recommend`、`notify` 不会刷新镜像。运行 `recommend` / `notify` 前先执行 `hits update`；默认 `notify` 的“今日最终推荐”还依赖本地 `index_daily` 缓存，缓存缺失时先执行 `quant data update -t index_daily`。
+- 镜像增量合并走 Arrow（`cache._merge_write_arrow`）：直读 parquet、零拷贝拼接、直写回，避免千万行大表 pandas 化的数 GB 峰值（2026-12-07 定时任务即因此 ArrowMemoryError 未推送）；类型对齐失败自动退回 pandas 合并。无增量时只推进 meta 水位线、不重写镜像，别用 parquet 的 mtime 判断是否刷新过。
 - 日期在 MySQL 中是 `CHAR(8)` 的 `YYYYMMDD`；CLI 也接受 `YYYY-MM-DD`。`amount` 单位是千元，`circ_mv` 单位是万元。行情面板包含后复权 `open/high/low/close` 和 `raw_*`；涨跌停判断用 `raw_close` 对 `raw_pre_close`（交易所除权后昨收，或 `up_limit/down_limit`），停牌判断用 `suspended`。
-- `src/quant/data/schemas.py` 是表注册表：`TABLES`（入库表）、`HIT_TABLES`（由 `HIT_STRATEGIES` 派生）、`LIMIT_TABLES`（涨跌停派生表）。`quant data init-db` 幂等。已有表加列需要在 `MIGRATIONS`/`WIDENINGS`（hit 表用 `HIT_ADDED_COLUMNS`）登记；新增源表需要 `ingest.SPECS` 条目；否则现有库或 `data update` 会漏掉。
+- `src/quant/data/schemas.py` 是表注册表：`TABLES`（入库表）、`HIT_TABLES`（由 `HIT_STRATEGIES` 派生）、`LIMIT_TABLES`（涨跌停派生表）。`quant data init-db` 幂等。已有表加列需要在 `MIGRATIONS`/`WIDENINGS`（hit 表用 `HIT_ADDED_COLUMNS`）登记；删列登记 `COLUMN_DROPS`，并同步改 DDL、列元组、策略 `hit_details` 输出与 README/docs 字段说明，随后 `hits update -s <策略> --from-date` 重算该表；新增源表需要 `ingest.SPECS` 条目；否则现有库或 `data update` 会漏掉。
 - `tmp_scripts/` 已纳入版本管理（`scripts/` 仍被 gitignore）；持久逻辑仍应放在 `src/quant`：生产链路逻辑放 `engine/`，收益研究等可复用辅助放 `research/`，`tmp_scripts/` 只放入口脚本。重建 CLI 逻辑在 `maintenance.py`（`parse_rebuild_args` / `run_rebuild_cli`）；`tests/test_rebuild_script.py`、`tests/test_multi_strategy_report.py` 只测库函数，不依赖本地 `tmp_scripts/`，全新克隆也能通过。
 - 每日盘后定时任务：Windows 任务 `MyAStockQuant_DailyUpdate` 在周一至周五 17:30 执行 `tmp_scripts/daily_update_task.cmd` -> `tmp_scripts/daily_update.py`，依次做行情更新、命中表更新、涨跌停表更新、状态校验和默认 `notify`（4 张卡）；非交易日跳过推送，日志在 `logs/daily_update.log`。任一步失败会返回非零退出码并推一张红色“量化任务异常”告警卡（webhook 未配置或飞书不可用时只写日志）；MySQL 建连瞬断（2003/2013）由 `db.get_connection` 重试 2 次。
+- 这台任务机的瓶颈是 Windows 提交内存（物理 + `D:\pagefile.sys`），不是物理内存本身：报 `malloc of size ... failed` 时先查提交余量（`Win32_OperatingSystem.FreeVirtualMemory`）。日常增量已是有界回看（峰值 ~2GB），一般无需专门腾内存；`--from-date 2018-01-01` 全量重建等重操作仍建议关掉 Code/Chat2DB 等大提交内存进程后执行。`daily_update_task.cmd` 带 `python -u`：stdout 块缓冲会把整段 print 输出挪到日志末尾，曾把一次运行伪装成“两次运行”，排查时别被日志顺序假象误导。
 - `daily.high/low` 以 Tushare `daily` 为准。
 
 ## 策略与命中表
@@ -29,6 +31,8 @@
 - 在 `src/quant/strategies/` 放非下划线开头的模块并用 `@register_strategy`，会自动发现；`_name.py` 表示禁用发现。
 - 实际生效参数来自 `configs/strategies/<name>.yaml`；`quant list` 只打印代码默认值。修改 `Params` 字段时必须同步 YAML。
 - 因果性：策略拿到的是整段已加载历史，包含信号日之后的行。只能使用当前/过去行；禁止负向 `shift`、全序列归一化、未来窗口。选股和部分策略有因果性测试。横截面策略实现 `prepare(market)` 且必须返回副本；`rank()` 可覆盖默认的 `amount` 排序分。
+- pandas 3 Copy-on-Write 内存约定（全历史面板千万行，冗余拷贝曾连续 OOM）：`prepare` 隔离入参用 `market.copy(deep=False)` 即可，禁止无谓深拷贝；`.loc` 行筛选已物化独立帧，不要再串 `.copy()`；`selection._compute_signals` 是列式装配（分组块逐列合并、随并随释），不要改回“分组帧列表 + 末尾一次 `pd.concat`”的双份峰值写法。
+- 面板加载是有界回看，不要改回 `history_warmup_days` 全历史：`hits.fill_hits` 用 max(各策略 `warmup_days`)+`PANEL_WARMUP_MARGIN`（窗口都是有界的，当前最长 rps_breakout 121 日）；`limits.fill_limits` 用 `STREAK_WARMUP_DAYS`（连板数余量）。新增策略必须把 `warmup_days` 声明为 ≥ 自身最大窗口，否则增量命中会算错。`limit_up_shakeout` 曾有的连板数列已按用户要求删除，勿再引入无界窗口字段。
 - 每个已注册策略都必须出现在 `HIT_STRATEGIES`，否则 `hits update -s all` 会指向不存在的表。增删名字时同步更新 `tests/test_schemas.py` 的元组断言。
 - 新策略默认使用通用命中表字段（`HIT_COLUMNS`，与 `hit_ma_volume` 相同），不要预先加入 `CUSTOM_HIT_COLUMNS`；只有用户明确要求重新设计某张命中表时，才登记定制列与 DDL。
 - `hit_<策略>` 表是派生数据：不参与 Tushare 抓取、缓存或夜间全量重建清空。`hits update -s X` 从 `ingest_log` 增量写入；缺省从 2018-01-01 起（`limit_up_pullback` 默认 2024-01-01），显式 `--from-date` 会先删除再重算该区间。改策略逻辑或参数后必须传 `--from-date`（如 2018-01-01），否则旧行会残留。
