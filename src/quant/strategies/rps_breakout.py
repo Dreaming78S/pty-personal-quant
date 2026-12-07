@@ -28,7 +28,9 @@ class RpsBreakout(Strategy):
         self.warmup_days = self.p.window + 1
 
     def prepare(self, market: pd.DataFrame) -> pd.DataFrame:
-        market = market.copy()
+        # pandas 3 Copy-on-Write：浅拷贝即可隔离入参（改列惰性拷贝、加列不碰原块），
+        # 千万行面板的深拷贝要数 GB 峰值内存。
+        market = market.copy(deep=False)
         market["trade_date"] = market["trade_date"].astype(str)
         dates = sorted(market["trade_date"].unique())
         rank_of = {d: i for i, d in enumerate(dates)}

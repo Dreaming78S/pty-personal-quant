@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import numpy as np
 import pandas as pd
 
 from quant.engine import loader
@@ -10,33 +11,48 @@ from quant.strategies.base import Strategy
 def _compute_signals(strategy: Strategy, market: pd.DataFrame,
                      rank_by: str, with_details: bool) -> pd.DataFrame:
     market = strategy.prepare(market)
-    frames = []
+    if market.empty:
+        return pd.DataFrame(columns=["ts_code", "trade_date", "signal", "score"])
+
+    # 列式装配：逐组只保留列数组，收尾逐列合并、合并完即释放该列的分组块。
+    # 旧实现“分组帧列表 + 末尾一次 pd.concat”会让全量数据同时存在两份
+    # （输入帧 + 拼接结果），千万行全历史面板上数 GB 的双份峰值直接 OOM。
+    chunks: dict[str, list] = {}
+    order: list[str] = []
+    group_lens: list[int] = []
+
     for ts_code, group in market.groupby("ts_code", sort=False):
         group = group.sort_values("trade_date")
         signals = strategy.generate_signals(group)
         scores = strategy.rank(group)
         if scores is None:
             scores = group[rank_by]
-        frame = pd.DataFrame({
-            "ts_code": ts_code,
-            "trade_date": group["trade_date"].values,
-            "signal": signals.fillna(False).astype(bool).values,
-            "score": pd.to_numeric(scores, errors="coerce").values,
-        })
+        columns = {
+            "ts_code": np.full(len(group), ts_code, dtype=object),
+            "trade_date": group["trade_date"].to_numpy(),
+            "signal": signals.fillna(False).astype(bool).to_numpy(),
+            "score": pd.to_numeric(scores, errors="coerce").to_numpy(),
+        }
         if with_details:
             details = strategy.hit_details(group, signals)
             if details is not None:
-                if len(details) != len(frame):
+                if len(details) != len(group):
                     raise ValueError(
                         f"{strategy.name} hit_details 长度不一致："
-                        f"{len(details)} != {len(frame)}")
-                frame = pd.concat(
-                    [frame, details.reset_index(drop=True)], axis=1)
-        frames.append(frame)
-    if not frames:
-        columns = ["ts_code", "trade_date", "signal", "score"]
-        return pd.DataFrame(columns=columns)
-    return pd.concat(frames, ignore_index=True)
+                        f"{len(details)} != {len(group)}")
+                for name in details.columns:
+                    columns[name] = details[name].to_numpy()
+        for name, values in columns.items():
+            if name not in chunks:
+                # 新列中途出现时，为已处理分组补 NaN，保证列内行对齐。
+                chunks[name] = [np.full(n, np.nan) for n in group_lens]
+                order.append(name)
+            chunks[name].append(values)
+        group_lens.append(len(group))
+
+    data = {name: np.concatenate(
+        [np.asarray(chunk) for chunk in chunks.pop(name)]) for name in order}
+    return pd.DataFrame(data)
 
 
 def compute_signals(strategy: Strategy, market: pd.DataFrame,

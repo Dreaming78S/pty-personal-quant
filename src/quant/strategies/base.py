@@ -65,8 +65,9 @@ class Strategy(ABC):
     def prepare(self, market: pd.DataFrame) -> pd.DataFrame:
         """横截面预计算钩子：可返回追加了因子列的行情面板；默认原样返回。
 
-        实现者必须返回副本（不得修改入参）；同一行只允许使用该行
-        trade_date 及更早的数据，禁止引用未来行。
+        实现者必须返回副本（不得修改入参）；pandas 3 Copy-on-Write 下
+        `market.copy(deep=False)` 即可满足隔离要求，无需深拷贝。
+        同一行只允许使用该行 trade_date 及更早的数据，禁止引用未来行。
         """
         return market
 
