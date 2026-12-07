@@ -1,13 +1,18 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 from decimal import Decimal
 from pathlib import Path
 
 import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
 
 from quant.data import db, ingest, schemas
+
+logger = logging.getLogger(__name__)
 
 
 def cache_dir() -> Path:
@@ -27,6 +32,11 @@ def _read_meta(table: str) -> dict:
     if not path.exists():
         return {}
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _write_meta(table: str, meta: dict) -> None:
+    _meta_path(table).write_text(
+        json.dumps(meta, ensure_ascii=False), encoding="utf-8")
 
 
 def _first_value(series: pd.Series):
@@ -60,8 +70,50 @@ def _write_cache(table: str, df: pd.DataFrame, watermark: str | None) -> Path:
     tmp = path.with_name(path.name + ".tmp")
     df.to_parquet(tmp, index=False)
     os.replace(tmp, path)
-    meta = {"watermark": watermark, "rows": len(df)}
-    _meta_path(table).write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+    _write_meta(table, {"watermark": watermark, "rows": len(df)})
+    return path
+
+
+def _merged_schema(existing: pa.Schema, delta: pa.Schema) -> pa.Schema:
+    """既有镜像列在前，增量新增列（表加列/加宽）追加到末尾。"""
+    fields = list(existing)
+    fields.extend(f for f in delta if f.name not in existing.names)
+    return pa.schema(fields)
+
+
+def _align_table(source: pa.Table, schema: pa.Schema) -> pa.Table:
+    """按目标 schema 重排列、补 null 列，并把每列 cast 成目标类型。"""
+    columns = []
+    for field in schema:
+        if field.name in source.column_names:
+            columns.append(source.column(field.name).cast(field.type))
+        else:
+            columns.append(pa.nulls(source.num_rows, type=field.type))
+    return pa.Table.from_arrays(columns, schema=schema)
+
+
+def _merge_write_arrow(table: str, path: Path, delta: pd.DataFrame,
+                       watermark: str | None) -> Path:
+    """在 Arrow 层完成增量合并并重写镜像，全程不做 pandas 整表物化。
+
+    daily/daily_basic 等千万行大表此前走 pandas：读镜像成 DataFrame、
+    concat 复制再整表写回，峰值内存要数 GB，内存紧张的定时任务直接
+    ArrowMemoryError（2026-12-07 盘后即因此未推送）。Arrow 直读直写 +
+    零拷贝 concat 后峰值约为单张镜像的解压大小。
+    """
+    existing = pq.read_table(path)
+    delta_table = pa.Table.from_pandas(delta, preserve_index=False)
+    schema = _merged_schema(existing.schema, delta_table.schema)
+    merged = pa.concat_tables([_align_table(existing, schema),
+                               _align_table(delta_table, schema)])
+    tmp = path.with_name(path.name + ".tmp")
+    pq.write_table(merged, tmp)
+    os.replace(tmp, path)
+    _write_meta(table, {"watermark": watermark, "rows": merged.num_rows})
+    # 合并完立即把 Arrow 内存池的空闲块还给操作系统；否则 ensure_all
+    # 连刷 daily、daily_basic 等大表时工作集累积，后面的表更容易 OOM。
+    del existing, delta_table, merged
+    pa.default_memory_pool().release_unused()
     return path
 
 
@@ -72,6 +124,9 @@ def ensure_cache(table: str) -> Path:
     缺失或数据库水位线缺失时整表重读，丢弃本地不可信数据；否则增量查询
     为空会把数据库中不存在的日期一直留在镜像里，且水位线回写后将永远
     命中 no-op 分支。
+
+    增量合并优先在 Arrow 层完成（见 _merge_write_arrow）；类型对齐失败时
+    退回 pandas 合并，语义与 DataFrame 直拼一致。
     """
     watermark = ingest.get_watermark(table)
     path = cache_path(table)
@@ -85,23 +140,32 @@ def ensure_cache(table: str) -> Path:
     # 必须整表重读；否则会保留数据库里已不存在的日期，或把旧快照重复拼接。
     reload_all = path.exists() and (
         cached is None or watermark is None or cached > watermark)
-    existing = (pd.DataFrame() if reload_all else _coerce_decimals(
-        pd.read_parquet(path) if path.exists() else pd.DataFrame()))
-    if path.exists() and date_col and cached and not reload_all:
-        delta = db.read_df(
+    incremental = path.exists() and date_col and cached and not reload_all
+
+    if incremental:
+        delta = _coerce_decimals(db.read_df(
             f"SELECT * FROM `{table}` WHERE `{date_col}` > %s ORDER BY `{date_col}`",
-            (cached,),
-        )
+            (cached,)))
+        if delta.empty:
+            # 无增量（非交易日、当日无数据等）：内容不变，只推进缓存水位线，
+            # 跳过整表重读重写，省掉大表数 GB 的峰值内存与数分钟 IO。
+            meta["watermark"] = watermark
+            _write_meta(table, meta)
+            return path
+        try:
+            return _merge_write_arrow(table, path, delta, watermark)
+        except (pa.ArrowInvalid, pa.ArrowTypeError) as exc:
+            logger.warning("缓存 %s 的 Arrow 合并失败，退回 pandas 合并：%s",
+                           table, exc)
+            existing = _coerce_decimals(pd.read_parquet(path))
     else:
-        delta = db.read_df(f"SELECT * FROM `{table}`")
-    delta = _coerce_decimals(delta)
+        delta = _coerce_decimals(db.read_df(f"SELECT * FROM `{table}`"))
+        existing = pd.DataFrame()
+
     if delta.empty:
         delta = pd.DataFrame(columns=schemas.columns_of(table))
-
-    if date_col is None:
-        # 非日期表 delta 就是整表快照，直接替换；拼接会把每次快照重复累积
-        df = delta
-    elif existing.empty:
+    # 非日期表 delta 就是整表快照，直接替换；拼接会把每次快照重复累积
+    if date_col is None or existing.empty:
         df = delta
     elif delta.empty:
         df = existing

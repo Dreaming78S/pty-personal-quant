@@ -257,3 +257,68 @@ def test_ensure_cache_converts_decimal_snapshot_to_float(monkeypatch):
     assert df["pe"].dtype == "float64"
     assert list(df["amount"]) == [1234.5]
     assert list(df["name"]) == ["示例"]
+
+
+def test_ensure_cache_appends_new_delta_column(monkeypatch):
+    """表加列（WIDENINGS）后增量合并：新列追加到末尾，旧行补空，列序保持镜像原序。"""
+    monkeypatch.setattr(cache.ingest, "get_watermark", lambda t: "20240102")
+    _fake_db(monkeypatch, lambda sql, params: pd.DataFrame(
+        {"ts_code": ["000001.SZ"], "trade_date": ["20240102"], "close": [10.0]}))
+    cache.ensure_cache("daily")
+
+    monkeypatch.setattr(cache.ingest, "get_watermark", lambda t: "20240103")
+    _fake_db(monkeypatch, lambda sql, params: pd.DataFrame(
+        {"trade_date": ["20240103"], "ts_code": ["000001.SZ"],
+         "close": [11.0], "vol": [123.0]}))
+
+    path = cache.ensure_cache("daily")
+
+    df = pd.read_parquet(path)
+    assert list(df.columns) == ["ts_code", "trade_date", "close", "vol"]
+    assert list(df["trade_date"]) == ["20240102", "20240103"]
+    assert pd.isna(df["vol"].iloc[0])
+    assert df["vol"].iloc[1] == 123.0
+
+
+def test_ensure_cache_skips_rewrite_when_delta_empty(monkeypatch):
+    """无增量时只推进缓存水位线，不整表重写（大表省数 GB 峰值内存与 IO）。"""
+    monkeypatch.setattr(cache.ingest, "get_watermark", lambda t: "20240102")
+    _fake_db(monkeypatch, lambda sql, params: pd.DataFrame(
+        {"ts_code": ["000001.SZ"], "trade_date": ["20240102"], "close": [10.0]}))
+    cache.ensure_cache("daily")
+    before = cache.cache_path("daily").read_bytes()
+
+    def fail(*args, **kwargs):
+        raise AssertionError("无增量时不应重写镜像")
+
+    monkeypatch.setattr(cache, "_write_cache", fail)
+    monkeypatch.setattr(cache, "_merge_write_arrow", fail)
+    monkeypatch.setattr(cache.ingest, "get_watermark", lambda t: "20240103")
+    _fake_db(monkeypatch, lambda sql, params: pd.DataFrame())
+
+    cache.ensure_cache("daily")
+
+    assert cache.cache_path("daily").read_bytes() == before
+    meta = json.loads(
+        (cache.cache_dir() / "daily.meta.json").read_text(encoding="utf-8"))
+    assert meta["watermark"] == "20240103"
+    assert meta["rows"] == 1
+
+
+def test_ensure_cache_arrow_fallback_keeps_pandas_semantics(monkeypatch):
+    """镜像列为 int64、增量返回 float64 时 Arrow cast 失败，退回 pandas 合并。"""
+    monkeypatch.setattr(cache.ingest, "get_watermark", lambda t: "20240102")
+    _fake_db(monkeypatch, lambda sql, params: pd.DataFrame(
+        {"ts_code": ["000001.SZ"], "trade_date": ["20240102"], "vol": [10]}))
+    cache.ensure_cache("daily")
+    assert pd.read_parquet(cache.cache_path("daily"))["vol"].dtype == "int64"
+
+    monkeypatch.setattr(cache.ingest, "get_watermark", lambda t: "20240103")
+    _fake_db(monkeypatch, lambda sql, params: pd.DataFrame(
+        {"ts_code": ["000001.SZ"], "trade_date": ["20240103"], "vol": [12.5]}))
+
+    path = cache.ensure_cache("daily")
+
+    df = pd.read_parquet(path)
+    assert list(df["vol"]) == [10.0, 12.5]
+    assert df["vol"].dtype == "float64"
