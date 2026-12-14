@@ -179,13 +179,18 @@ def format_pair_message(trade_date: str, hits: pd.DataFrame) -> FeishuMessage:
 
 
 def _format_shakeout_stock(index: int, name, industry, raw_close,
-                           volume_ratio, turnover_rate) -> str:
-    """涨停洗盘明细行：名称、信号日收盘价、行业、量比、换手率。"""
+                           volume_ratio, turnover_rate,
+                           low_break=None) -> str:
+    """涨停洗盘明细行：名称、收盘价、行业、量比、换手率、刺破标记。"""
     name_text = "-" if name is None or pd.isna(name) else f"**{name}**"
     industry_text = "-" if industry is None or pd.isna(industry) else industry
-    return (f"{index}. {name_text} 收盘 {_fmt(raw_close, '.2f')} "
+    line = (f"{index}. {name_text} 收盘 {_fmt(raw_close, '.2f')} "
             f"[{industry_text}] 量比 {_fmt(volume_ratio, '.2f')} "
             f"换手率 {_fmt_pct(turnover_rate)}")
+    # 最低价刺破昨收（幅度 > 0）时行尾标记；除权日按交易所除权后昨收口径。
+    if low_break is not None and not pd.isna(low_break) and low_break > 0:
+        line += f" ⚠刺破昨收 {low_break:.2f}%"
+    return line
 
 
 def format_limit_up_shakeout_message(trade_date: str,
@@ -194,7 +199,8 @@ def format_limit_up_shakeout_message(trade_date: str,
 
     量比使用 hit_limit_up_shakeout.volume_ratio，即
     volume(T) / volume(T-1)；缺失值排在最后。换手率使用
-    hit_limit_up_shakeout.turnover_rate，单位为 %。
+    hit_limit_up_shakeout.turnover_rate，单位为 %。最低价刺破昨收
+    （low_break_pre_close_pct > 0）的行尾追加 ⚠刺破昨收 标记。
     """
     title = f"【{LIMIT_UP_SHAKEOUT_MESSAGE_KEY}】{_display_date(trade_date)}"
     if rows.empty:
@@ -225,7 +231,7 @@ def format_limit_up_shakeout_message(trade_date: str,
         _format_shakeout_stock(
             index, row.get("name"), row.get("industry"),
             row.get("raw_close"), row.get("volume_ratio"),
-            row.get("turnover_rate"))
+            row.get("turnover_rate"), row.get("low_break_pre_close_pct"))
         for index, (_, row) in enumerate(work.iterrows(), start=1)
     ]
     return _finish(f"{title} 命中 {len(work)} 只（按量比升序）", lines, True,
@@ -405,7 +411,7 @@ def build_limit_up_shakeout_message(date: str | None = None) -> FeishuMessage:
     table = schemas.hit_table_name(LIMIT_UP_SHAKEOUT_STRATEGY)
     rows = db.read_df(
         f"SELECT name, industry, raw_close, volume_ratio, turnover_rate, "
-        f"`rank`, ts_code "
+        f"low_break_pre_close_pct, `rank`, ts_code "
         f"FROM `{table}` WHERE trade_date=%s ORDER BY `rank`, ts_code",
         (target,))
     return format_limit_up_shakeout_message(target, rows)

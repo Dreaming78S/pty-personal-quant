@@ -78,6 +78,7 @@ def _shakeout_rows():
         "raw_close": [10.5, 20.25, 30.0, 40.0],
         "volume_ratio": [3.2, 1.1, 2.0, None],
         "turnover_rate": [5.2, 3.45, 8.0, None],
+        "low_break_pre_close_pct": [0.0, 1.23, 0.0, None],
     })
 
 
@@ -266,7 +267,7 @@ def test_format_limit_up_shakeout_message_sorts_by_volume_ratio():
     assert message.title == (
         "【涨停洗盘明细】2026-09-18 命中 4 只（按量比升序）")
     assert message.lines == (
-        "1. **低量比** 收盘 20.25 [行业B] 量比 1.10 换手率 3.45%",
+        "1. **低量比** 收盘 20.25 [行业B] 量比 1.10 换手率 3.45% ⚠刺破昨收 1.23%",
         "2. **中量比** 收盘 30.00 [行业C] 量比 2.00 换手率 8.00%",
         "3. **高量比** 收盘 10.50 [行业A] 量比 3.20 换手率 5.20%",
         "4. **缺失** 收盘 40.00 [行业D] 量比 - 换手率 -",
@@ -326,6 +327,7 @@ def test_build_limit_up_shakeout_message_checks_watermark_and_queries(
     assert "hit_limit_up_shakeout" in sql
     assert "volume_ratio" in sql
     assert "turnover_rate" in sql
+    assert "low_break_pre_close_pct" in sql
     assert "ORDER BY" in sql
     assert params == ("20260918",)
 
