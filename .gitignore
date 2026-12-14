@@ -11,7 +11,7 @@ wheels/
 
 .env
 data_cache/
-data/
+/data/
 outputs/
 logs/
 .pytest_cache/
