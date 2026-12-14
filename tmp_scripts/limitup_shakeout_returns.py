@@ -14,8 +14,9 @@
    0 表示该侧不设限）。
 5. T+1 买入低开：raw_open(T+1) / raw_close(T) - 1 ∈ DEFAULT_ENTRY_GAP
    （原始价口径，与软件显示价格一致；DEFAULT_ENTRY_GAP 支持多区间并集）
-6. 信号日最低价不破前一交易日收盘（后复权 low(T) >= close(T-1)），默认要求，
-   可用 --no-require-low-support 关闭。
+6. 信号日最低价相对前一交易日收盘（后复权 low(T) vs close(T-1)）：
+   DEFAULT_LOW_BREAK_MODE 控制，no_break=只选未刺破（默认），
+   break=只选刺破，any=不要求；可用 --low-break-mode 调整。
 7. 自定义剔除信号日：DEFAULT_EXCLUDE_SIGNAL_DAYS，在二次筛选之后执行，支持
    - {"some_date": {"20241008"}}：剔除指定交易日；
    - {"daily_single_max_limit": 5}：当日入选信号数 > 5 时，随机保留 5 条买入；
@@ -53,7 +54,8 @@
     uv run python tmp_scripts/limitup_shakeout_returns.py --sell-n 3 --report  # 最多持有到 T+3
     uv run python tmp_scripts/limitup_shakeout_returns.py --volume-ratio-range 1.5 --report
     uv run python tmp_scripts/limitup_shakeout_returns.py --volume-ratio-range 1.5 5 --report
-    uv run python tmp_scripts/limitup_shakeout_returns.py --no-require-low-support --report
+    uv run python tmp_scripts/limitup_shakeout_returns.py --low-break-mode break --report
+    uv run python tmp_scripts/limitup_shakeout_returns.py --low-break-mode any --report
 
 样本来自 hit_limit_up_shakeout（策略名 limit_up_shakeout）。若策略逻辑或参数有调整，先执行：
     uv run quant hits update -s limit_up_shakeout --from-date 2018-01-01
@@ -109,7 +111,7 @@ DEFAULT_CLOSE_CHG = (0.0, 0.11)
 DEFAULT_N_DAYS_RISE = "unlimited"
 # T 日量比区间：vol(T)/vol(T-1) ∈ [lower, upper]。
 # None 表示该侧不设限；CLI 用 0 表示该侧不设限。
-DEFAULT_VOLUME_RATIO_RANGE: tuple[float | None, float | None] = (1.6, 2)
+DEFAULT_VOLUME_RATIO_RANGE: tuple[float | None, float | None] = (1.5, None)
 
 # 自定义剔除信号日（在二次筛选之后执行）：
 # - "some_date": 要剔除的交易日集合，支持 "YYYYMMDD" / "YYYY-MM-DD"；
@@ -130,18 +132,24 @@ DEFAULT_EXCLUDE_SIGNAL_DAYS: dict = {
 #   ((-0.06, -0.01),)                       → 仅 [-6%, -1%]
 #   ((-0.06, -0.01), (-0.09, -0.08))        → [-6%, -1%] ∪ [-9%, -8%]
 # CLI 也可直接写：--entry-gap -0.06 -0.01 -0.09 -0.08
-DEFAULT_ENTRY_GAP: tuple[tuple[float, float], ...] = ((-0.042, -0.008),)
+DEFAULT_ENTRY_GAP: tuple[tuple[float, float], ...] = ((-0.06, -0.01),)
 
 # T+1 限价买入下探深度 delta（百分点）：0 = 开盘价买入
 DEFAULT_DELTA = 0
-DEFAULT_REQUIRE_LOW_SUPPORT = True
+
+# 信号日最低价（后复权）相对前一交易日收盘价的条件：
+# - "no_break": 只选未刺破（low(T) >= close(T-1)），等价于旧 require_low_support=True
+# - "break":    只选刺破（low(T) < close(T-1)）
+# - "any":      不要求
+DEFAULT_LOW_BREAK_MODE = "no_break"
+LOW_BREAK_MODES = ("no_break", "break", "any")
 
 # 最长持有到 T+N（交易日）：T+1 买入，T+2 起盘中触及止盈目标即卖出，
 # 一直未触发则 T+N 收盘卖出。N=2 等价于原来的 T+2 固定卖出。
-DEFAULT_SELL_N = 3
+DEFAULT_SELL_N = 4
 
 
-DEFAULT_GENERATE_REPORT = False
+DEFAULT_GENERATE_REPORT = True
 
 
 # 现金口径
@@ -200,6 +208,7 @@ TRADE_CN = {
 CONTEXT_CN = {
     "industry": "公司所属行业",
     # T 日盘后（选股时可知）
+    "t_close_raw": "命中日收盘价(不复权)",
     "t_circ_mv_yi": "T日收盘后流通市值(亿元)",
     "amount_ratio_t_prev": "T成交额/T-1成交额",
     "t_open_vs_prev_close_adj": "T日开盘相对T-1收盘(后复权)",
@@ -245,6 +254,7 @@ CASH_TRADES_COLUMN_ORDER = [
     "sell_date",
     "exit_offset",
     # T 日盘后（选股时可知）
+    "t_close_raw",
     "t_circ_mv_yi",
     "volume_ratio",
     "amount_ratio_t_prev",
@@ -476,6 +486,36 @@ def volume_ratio_in_range(volume_ratio: pd.Series, value) -> pd.Series:
     return mask
 
 
+def normalize_low_break_mode(value) -> str:
+    """把最低价条件规整为 no_break / break / any。"""
+    mode = str(value).strip().lower()
+    if mode not in LOW_BREAK_MODES:
+        raise ValueError(
+            f"最低价条件必须是 {'/'.join(LOW_BREAK_MODES)} 之一，收到 {value!r}"
+        )
+    return mode
+
+
+def fmt_low_break_mode(value) -> str:
+    """格式化最低价条件，用于报告与终端输出。"""
+    mode = normalize_low_break_mode(value)
+    return {
+        "no_break": "只选未刺破（后复权 low(T) >= close(T-1)）",
+        "break": "只选刺破（后复权 low(T) < close(T-1)）",
+        "any": "不要求",
+    }[mode]
+
+
+def low_break_mask(samples: pd.DataFrame, mode: str) -> pd.Series:
+    """按最低价条件生成布尔 mask；缺失值视为不满足。"""
+    mode = normalize_low_break_mode(mode)
+    if mode == "no_break":
+        return samples["passed_low_support"].fillna(False).astype(bool)
+    if mode == "break":
+        return samples["passed_low_break"].fillna(False).astype(bool)
+    return pd.Series(True, index=samples.index)
+
+
 def normalize_signal_date(value) -> str:
     """把单个信号日规整为 YYYYMMDD，支持 YYYYMMDD / YYYY-MM-DD。"""
     text = str(value).strip()
@@ -584,7 +624,7 @@ def apply_signal_day_exclusions_to_samples(
 
     只统计 samples["included"] 为 True 的样本：这些样本已经通过
     DEFAULT_GAP / CLOSE_CHG / N_DAYS_RISE / 量比区间 / ENTRY_GAP /
-    DELTA / require_low_support 等全部筛选。
+    DELTA / low_break_mode 等全部筛选。
     """
     cfg = normalize_signal_day_exclusions(rules)
     if samples.empty:
@@ -767,12 +807,14 @@ def parse_args(
         ),
     )
     parser.add_argument(
-        "--require-low-support",
-        action=argparse.BooleanOptionalAction,
-        default=DEFAULT_REQUIRE_LOW_SUPPORT,
+        "--low-break-mode",
+        choices=LOW_BREAK_MODES,
+        default=DEFAULT_LOW_BREAK_MODE,
         help=(
-            "是否要求信号日最低价 >= 前一日收盘价（后复权 "
-            "low(T) / close(T-1)），默认要求；用 --no-require-low-support 关闭"
+            "信号日最低价（后复权）相对前一日收盘价的条件："
+            "no_break=只选未刺破（low(T)>=close(T-1)）；"
+            "break=只选刺破（low(T)<close(T-1)）；any=不要求。"
+            f"默认 {DEFAULT_LOW_BREAK_MODE}"
         ),
     )
     parser.add_argument(
@@ -1272,7 +1314,7 @@ def build_samples(
     exit_tiers: tuple,
     entry_gap_ranges: tuple[tuple[float, float], ...] | tuple[float, float],
     delta_pct: float = 0.0,
-    require_low_support: bool = False,
+    low_break_mode: str = "any",
     compute_reasons: bool = True,
     sell_n: int = DEFAULT_SELL_N,
     volume_ratio_range: tuple[float | None, float | None] | None = None,
@@ -1290,6 +1332,9 @@ def build_samples(
     >0 时买入价 = open(T+1) - (delta_pct/100)×close(T)，T+1 最低价触及才成交，
     未成交样本不纳入（included=False）。止盈分档涨幅与卖出价均以买入价为基准。
 
+    low_break_mode 为信号日最低价（后复权）相对前一日收盘的条件：
+    "no_break" 只选未刺破、"break" 只选刺破、"any" 不要求。
+
     sell_n 为最长持有到 T+N（默认 2）：T+2 起逐日检查，开盘高于目标价按开盘价
     卖出、盘中最高价触及目标价按目标价卖出；一直未触发则 T+N 收盘卖出。
 
@@ -1300,6 +1345,7 @@ def build_samples(
     """
     entry_gap_ranges = normalize_entry_gap_ranges(entry_gap_ranges)
     rise_cfg = normalize_n_days_rise(n_days_rise)
+    low_break_mode = normalize_low_break_mode(low_break_mode)
     samples = _merge_role(
         hits,
         prices,
@@ -1678,8 +1724,10 @@ def build_samples(
     samples["passed_volume_ratio"] = volume_ratio_in_range(
         samples["volume_ratio"], volume_ratio_range
     )
-    # 可选条件：信号日最低价（后复权）不低于前一交易日收盘价（后复权）。
+    # 信号日最低价（后复权）相对前一交易日收盘价（后复权）：
+    # passed_low_support = 未刺破，passed_low_break = 刺破。
     samples["passed_low_support"] = samples["t_adj_low"].ge(samples["prev_adj_close"])
+    samples["passed_low_break"] = samples["t_adj_low"].lt(samples["prev_adj_close"])
     included_mask = (
         samples["passed_gap"]
         & samples["passed_close"]
@@ -1687,8 +1735,7 @@ def build_samples(
         & samples["passed_entry_gap"]
         & samples["passed_volume_ratio"]
     )
-    if require_low_support:
-        included_mask &= samples["passed_low_support"]
+    included_mask &= low_break_mask(samples, low_break_mode)
     samples["included"] = (
         included_mask & samples["return_adj"].notna() & samples["buy_filled"]
     )
@@ -1735,7 +1782,7 @@ def build_samples(
     if compute_reasons:
         samples["exclusion_reason"] = samples.apply(
             lambda row: _exclusion_reason(
-                row, rise_cfg, require_low_support, volume_ratio_range
+                row, rise_cfg, low_break_mode, volume_ratio_range
             ),
             axis=1,
         )
@@ -1747,7 +1794,7 @@ def build_samples(
 def _exclusion_reason(
     row: pd.Series,
     rise_cfg,
-    require_low_support: bool = False,
+    low_break_mode: str = "any",
     volume_ratio_range: tuple[float | None, float | None] | None = None,
 ) -> str:
     if bool(row["included"]):
@@ -1774,8 +1821,19 @@ def _exclusion_reason(
                 reasons.append(f"T日量比高于 {vol_upper:g}")
             else:
                 reasons.append("T日量比不在区间")
-    if require_low_support and not bool(row["passed_low_support"]):
-        reasons.append("T日最低价低于前一交易日收盘价")
+    if low_break_mode != "any":
+        passed = (
+            row["passed_low_support"]
+            if low_break_mode == "no_break"
+            else row["passed_low_break"]
+        )
+        if not bool(passed):
+            if pd.isna(row["t_adj_low"]) or pd.isna(row["prev_adj_close"]):
+                reasons.append("缺少T日最低价或前一日收盘价，无法判断是否刺破")
+            elif low_break_mode == "no_break":
+                reasons.append("T日最低价低于前一交易日收盘价")
+            else:
+                reasons.append("T日最低价未低于前一交易日收盘价")
     if rise_cfg is not None:
         rise_days = rise_cfg[0]
         if pd.isna(row["rise_ref_date"]):
@@ -2606,6 +2664,7 @@ def build_export_context(included: pd.DataFrame) -> pd.DataFrame:
             "hit_date": included["hit_date"].astype(str),
             "ts_code": included["ts_code"].astype(str),
             "industry": industry.to_numpy(),
+            "t_close_raw": included["t_close_raw"].to_numpy(),
             "t_circ_mv_yi": (included["t_circ_mv"] / 10000.0).round(2).to_numpy(),
             "volume_ratio": included["volume_ratio"].round(4).to_numpy(),
             "amount_ratio_t_prev": included["amount_ratio_t_prev"].round(4).to_numpy(),
@@ -2842,8 +2901,7 @@ def build_cash_report(
         f"- 买入 delta：`{args.delta:g}%`（0 = 开盘价买入）",
         f"- 持有窗口：`T+2 ~ T+{args.sell_n}`（T+1 买入；盘中触及目标价即卖出，"
         f"一直未触发则 T+{args.sell_n} 收盘卖出）",
-        f"- 信号日最低价条件：{'要求' if args.require_low_support else '不要求'}"
-        "（后复权 `low(T) >= close(T-1)`）",
+        f"- 信号日最低价条件：{fmt_low_break_mode(args.low_break_mode)}",
         f"- 样本数：{len(trades)}",
         f"- 每笔预算：`{args.position:,.0f}` 元",
         f"- 手数模式：`{args.lot_mode}`（100 股/手）",
@@ -3074,9 +3132,7 @@ def main(
         f"  T+1买入低开（原始价，相对T日收盘）："
         f"{fmt_entry_gap_ranges(args.entry_gap)}（闭区间）"
     )
-    print(
-        f"  T日最低价>=前一日收盘：{'要求' if args.require_low_support else '不要求'}"
-    )
+    print(f"  信号日最低价条件：{fmt_low_break_mode(args.low_break_mode)}")
     if args.delta > 0:
         print(
             f"  买入规则：T+1 限价单，基准价 = (1 + a - {args.delta:g}%) × close(T)"
@@ -3124,7 +3180,7 @@ def main(
         exit_tiers,
         args.entry_gap,
         delta_pct=args.delta,
-        require_low_support=args.require_low_support,
+        low_break_mode=args.low_break_mode,
         sell_n=args.sell_n,
         volume_ratio_range=args.volume_ratio_range,
     )
@@ -3162,8 +3218,7 @@ def main(
         & samples["passed_entry_gap"]
         & samples["passed_volume_ratio"]
     )
-    if args.require_low_support:
-        filters_mask &= samples["passed_low_support"]
+    filters_mask &= low_break_mask(samples, args.low_break_mode)
     filters_mask &= ~samples["dropped_by_signal_day_rule"]
     not_filled_n = int((filters_mask & ~samples["buy_filled"]).sum())
 
@@ -3263,7 +3318,7 @@ def main(
             "entry_gap_ranges": [list(r) for r in args.entry_gap],
             "entry_gap_union": fmt_entry_gap_ranges(args.entry_gap),
             "delta": args.delta,
-            "require_low_support": args.require_low_support,
+            "low_break_mode": args.low_break_mode,
             "exit_tiers": tiers_to_jsonable(exit_tiers),
             "exit_tiers_source": tiers_source,
             "hit_samples": len(samples),

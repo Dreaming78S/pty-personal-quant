@@ -195,7 +195,7 @@ def build_base(start: str, end: str) -> tuple[pd.DataFrame, list[str]]:
         ((None, None, 0.04),),
         ((-0.11, 0.11),),
         delta_pct=0.0,
-        require_low_support=False,
+        low_break_mode="any",
         compute_reasons=False,
         sell_n=max(SELL_NS),
         volume_ratio_range=None,

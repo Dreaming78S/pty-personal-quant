@@ -408,7 +408,7 @@ def main(argv: list[str] | None = None) -> int:
         FIXED_N_DAYS_RISE,
         DEFAULT_EXIT_TIERS,
         FIXED_ENTRY_GAP,
-        require_low_support=True,
+        low_break_mode="no_break",
         compute_reasons=False,
     )
     sel = samples[samples["passed_low_support"]].copy()

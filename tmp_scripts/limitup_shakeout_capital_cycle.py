@@ -1456,7 +1456,7 @@ def main(argv: list[str] | None = None) -> int:
         exit_tiers,
         args.entry_gap,
         delta_pct=args.delta,
-        require_low_support=args.require_low_support,
+        low_break_mode="no_break" if args.require_low_support else "any",
         compute_reasons=False,
     )
     included = samples[samples["included"]].copy().reset_index(drop=True)

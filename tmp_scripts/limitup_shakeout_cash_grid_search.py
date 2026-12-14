@@ -1613,7 +1613,7 @@ def main(argv: list[str] | None = None) -> int:
             tiers,
             entry_gap,
             delta_pct=0.0,
-            require_low_support=require_low_support,
+            low_break_mode="no_break" if require_low_support else "any",
             compute_reasons=False,
         )
 
