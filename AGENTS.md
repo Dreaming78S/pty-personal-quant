@@ -35,9 +35,9 @@
 - 面板加载是有界回看，不要改回 `history_warmup_days` 全历史：`hits.fill_hits` 用 max(各策略 `warmup_days`)+`PANEL_WARMUP_MARGIN`（窗口都是有界的，当前最长 rps_breakout 121 日）；`limits.fill_limits` 用 `STREAK_WARMUP_DAYS`（连板数余量）。新增策略必须把 `warmup_days` 声明为 ≥ 自身最大窗口，否则增量命中会算错。`limit_up_shakeout` 曾有的连板数列已按用户要求删除，勿再引入无界窗口字段。
 - 每个已注册策略都必须出现在 `HIT_STRATEGIES`，否则 `hits update -s all` 会指向不存在的表。增删名字时同步更新 `tests/test_schemas.py` 的元组断言。
 - 新策略默认使用通用命中表字段（`HIT_COLUMNS`，与 `hit_ma_volume` 相同），不要预先加入 `CUSTOM_HIT_COLUMNS`；只有用户明确要求重新设计某张命中表时，才登记定制列与 DDL。
-- `hit_<策略>` 表是派生数据：不参与 Tushare 抓取、缓存或夜间全量重建清空。`hits update -s X` 从 `ingest_log` 增量写入；缺省从 2018-01-01 起（`limit_up_pullback` 默认 2024-01-01），显式 `--from-date` 会先删除再重算该区间。改策略逻辑或参数后必须传 `--from-date`（如 2018-01-01），否则旧行会残留。
-- 新增策略还需要 `tests/test_strategy_<name>.py`、README 策略表一行，然后执行 `data init-db` 和 `hits update -s <name> --from-date 2018-01-01`（`limit_up_pullback` 按默认起点 2024-01-01）。完整清单见 README「策略变更标准操作流程」。
-- `limit_up_daily` / `limit_down_daily` 是行情派生表：只统计收盘封板，严格按 `60`/`00` 开头选主板，非当日 ST、非次新（上市满 60 个交易日）、非停牌；`raw_close` 对 `stk_limit.up_limit/down_limit` 判定。`quant limit update` 从 `ingest_log` 增量写入，显式 `--from-date` 先删区间再重算；水位线只前进。
+- `hit_<策略>` 表是派生数据：不参与 Tushare 抓取、缓存或夜间全量重建清空。`hits update -s X` 从 `ingest_log` 增量写入；缺省从 2018-01-01 起（`limit_up_pullback` 默认 2024-01-01、`limit_up_cluster` 默认 2025-01-01），显式 `--from-date` 会先删除再重算该区间。改策略逻辑或参数后必须传 `--from-date`（如 2018-01-01），否则旧行会残留。
+- 新增策略还需要 `tests/test_strategy_<name>.py`、README 策略表一行，然后执行 `data init-db` 和 `hits update -s <name> --from-date 2018-01-01`（`limit_up_pullback` 按默认起点 2024-01-01、`limit_up_cluster` 按默认起点 2025-01-01）。完整清单见 README「策略变更标准操作流程」。
+- `limit_up_daily` / `limit_down_daily` / `limit_up_streak_daily` 是行情派生表：只统计收盘封板，严格按 `60`/`00` 开头选主板，非当日 ST、非次新（上市满 60 个交易日）、非停牌；`raw_close` 对 `stk_limit.up_limit/down_limit` 判定。梯队表只记 2 连板及以上、超 10 板按 10 记（真实连板数在 `limit_up_daily.streak`），默认起点 2025-01-01。`quant limit update` 从 `ingest_log` 增量写入，显式 `--from-date` 先删区间再重算；水位线只前进。
 - 入库水位线只前进；显式 `--from-date` 会重拉更早日期，但不会回退水位线。
 
 ## 选股不变量

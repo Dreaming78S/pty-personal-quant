@@ -19,7 +19,7 @@ uv run quant select -s ma_volume                 # 选股（默认最新交易�
 uv run quant select -s ma_volume -n 50           # 只输出前 50 只
 uv run quant select -s ma_volume --boards all    # 不限板块（main,gem,star,bse 可逗号组合）
 uv run quant hits update -s all                  # 回填/增量写入 hit_<策略> 历史命中表
-uv run quant limit update                        # 回填/增量写入主板涨停、跌停股表
+uv run quant limit update                        # 回填/增量写入主板涨停、跌停股表与连板梯队表
 uv run quant recommend                           # 显示当日最终推荐（七个指数闸门 + 分层，只读不推送）
 uv run quant notify                              # 飞书推送默认四张卡：今日最终推荐（列七指数） + 趋势跌停/涨停洗盘 + 涨停洗盘明细 + 多策略共振
 uv run quant notify -s all --dry-run             # 只打印不发送，预览全策略卡模式（含共振、复合）
@@ -30,7 +30,7 @@ uv run quant notify -s all --dry-run             # 只打印不发送，预览�
 ```bash
 uv run quant data update     # 1. 行情增量入库（建议交易日 17:30 后执行）
 uv run quant hits update     # 2. 各策略命中表增量写入（可 -s 指定策略）
-uv run quant limit update    # 3. 主板涨停、跌停股表增量写入
+uv run quant limit update    # 3. 主板涨停、跌停股与连板梯队表增量写入
 uv run quant data status     # 4. 校验各 hit_<策略>、limit_*_daily 水位线已追平最新交易日
 uv run quant recommend       # 5. 输出当日最终推荐（可选，列七个指数状态）
 uv run quant notify          # 6. 飞书推送默认四张卡（可选）
@@ -47,7 +47,7 @@ uv run quant notify          # 6. 飞书推送默认四张卡（可选）
 
 ## 策略历史命中（hit_&lt;策略&gt;）
 
-- `uv run quant hits update -s all` 把每个策略历史上每日全部命中的股票写入对应 `hit_<策略名>` 表；默认从 2018-01-01 回填（与行情数据起点一致），水位线存 `ingest_log`，可增量续跑、幂等重跑。`limit_up_pullback` 例外：默认只从 2024-01-01 开始记录，需要全历史时显式传 `--from-date 2018-01-01`。已有旧表（水位线停留在 2024）时需显式 `--from-date 2018-01-01` 才能补齐历史
+- `uv run quant hits update -s all` 把每个策略历史上每日全部命中的股票写入对应 `hit_<策略名>` 表；默认从 2018-01-01 回填（与行情数据起点一致），水位线存 `ingest_log`，可增量续跑、幂等重跑。个别策略默认起点更晚：`limit_up_pullback` 从 2024-01-01、`limit_up_cluster` 从 2025-01-01 开始记录，需要全历史时显式传 `--from-date 2018-01-01`。已有旧表（水位线停留在默认起点）时同样需显式 `--from-date 2018-01-01` 才能补齐历史
 - 显式传 `--from-date` 视为重算：先清空该区间旧命中再重新计算（策略口径调整后用它刷新历史）
 - 默认口径与 `select` 一致（沪深主板、非ST、上市≥60日、非停牌；`select` 可用 `--boards` 放宽）：`rank` 按 score 降序编号，`score` 为该策略排序分（成交额 / 流通市值 / RPS），`params` 保存当次运行的策略参数快照。`hit_resistance_breakout` / `hit_limit_up_pullback` / `hit_limit_up_shakeout` 使用专用列（无 `score`/`prev_hit`/`hit_*d` 等），`rank` 分别按 `change_pct` / `selection_day_volume_ratio` / `signal_day_amt` 降序编号
 - 字段（通用表）：`industry`（行业快照）、`prev_hit`（同策略上一交易日是否命中）、`hit_3d/hit_5d/hit_10d`（同策略前 3/5/10 个交易日命中天数，不含当日、停牌日占窗口）、`streak`（同策略连续命中天数，含当日）
@@ -57,15 +57,17 @@ uv run quant notify          # 6. 飞书推送默认四张卡（可选）
 - 通用表的历史列（`prev_hit/hit_3d/...`）只统计**表内已记录的命中**（自 2018-01-02 起；受各策略暖机影响，部分策略的首个信号会晚于该日），每行都可用表自身复核；命中计算按有界回看加载面板（窗口起点前推 max(各策略 `warmup_days`)+缓冲，起点过早时钳到数据起点），策略窗口全部有界，结果与全历史加载、水位线、重跑次数完全一致（单日 `select` 对暖机期内长期停牌股可能略有差异）。三张专用命中表（`hit_resistance_breakout` / `hit_limit_up_pullback` / `hit_limit_up_shakeout`）不使用这些历史列
 - 命中表是派生数据：不参与 Tushare 抓取、本地 Parquet 缓存与夜间全量重建清空；`quant data status` 可查看行数与水位线
 
-## 涨跌停股（limit_*_daily）
+## 涨跌停股与连板梯队（limit_*_daily）
 
-- `uv run quant limit update` 从 `daily`、`stk_limit`、`daily_basic` 等本地数据推导两张表：
+- `uv run quant limit update` 从 `daily`、`stk_limit`、`daily_basic` 等本地数据推导三张表：
   - `limit_up_daily`：主板收盘涨停股
   - `limit_down_daily`：主板收盘跌停股
+  - `limit_up_streak_daily`：主板连板梯队（当日收盘 2 连板及以上的股票）
 - 统计口径：只统计收盘封住涨停/跌停；`ts_code` 以 `60` 或 `00` 开头（沪深主板）；按 `namechange` 排除当日 ST；排除上市不满 60 个交易日的新股；排除停牌。
 - 涨跌停判定用 `raw_close` 对比 `stk_limit` 的 `up_limit/down_limit`，不用涨幅阈值；`is_one_word` 标记一字板，`streak` 为连续涨停/跌停交易日数（停牌或断板后重新从 1 开始）。
-- 默认从 2018-01-01 回填，水位线存 `ingest_log`，可增量续跑、幂等重跑；显式传 `--from-date` 视为重算：先清空该区间旧行再重新计算。
-- 两张表是派生数据：不参与 Tushare 抓取、本地 Parquet 缓存与夜间全量重建清空；`quant data status` 可查看行数与水位线。Tushare `limit_list_d` 的 `first_time/last_time/open_times` 等盘中字段无法从日线推导，当前表不包含。
+- `limit_up_streak_daily` 的 `streak` 取值 2..10，超过 10 板按 10 记（真实连板数保留在 `limit_up_daily.streak`）；列比 `limit_up_daily` 精简（无 OHLC、`limit_price`、`total_mv`），是 `limit_up_daily` 的派生视图，口径完全一致。
+- 默认从 2018-01-01 回填（`limit_up_streak_daily` 默认从 2025-01-01），水位线存 `ingest_log`，可增量续跑、幂等重跑；显式传 `--from-date` 视为重算：先清空该区间旧行再重新计算。
+- 三张表是派生数据：不参与 Tushare 抓取、本地 Parquet 缓存与夜间全量重建清空；`quant data status` 可查看行数与水位线。Tushare `limit_list_d` 的 `first_time/last_time/open_times` 等盘中字段无法从日线推导，当前表不包含。
 
 ## 飞书通知
 
@@ -73,7 +75,7 @@ uv run quant notify          # 6. 飞书推送默认四张卡（可选）
 - `uv run quant notify`（默认）：发四张卡，解决"推荐太多不知道选哪个"的问题：
   - **今日最终推荐**：列出 **沪深300、上证、深证、创业板、中证500、中证1000、科创50** 七个指数与 20 日均线的关系（↑/↓），然后按规则分层为「重点」「备选」，最多 10 只；纪律为 T+1 开盘买入、T+2 收盘卖出（最多 T+3），不随盘中小赚就跑。即使真实闸门未全开，也会把股票列出来作为观察清单，方便你综合判断。
   - **趋势跌停+涨停洗盘**：当日命中 `uptrend_limit_down` 和/或 `limit_up_shakeout` 的股票合并展示；同一股票命中两个策略时只列一行并附上两个策略标签，按命中策略数降序、成交额降序，绿色卡片头。
-  - **涨停洗盘明细**：单独列出当日 `limit_up_shakeout` 的全部命中股票（读取 `hit_limit_up_shakeout` 的策略信号，不含 `tmp_scripts` 回测的二次筛选），每行附信号日收盘价、行业、量比（信号日成交量/前一日成交量）和换手率，按量比从小到大排序；量比缺失的股票排在最后，蓝绿色卡片头。
+  - **涨停洗盘明细**：单独列出当日 `limit_up_shakeout` 的全部命中股票（读取 `hit_limit_up_shakeout` 的策略信号，不含 `tmp_scripts` 回测的二次筛选），每行附信号日收盘价、行业、量比（信号日成交量/前一日成交量）和换手率，按量比从小到大排序；量比缺失的股票排在最后；最低价刺破昨收的股票行尾标记「⚠刺破昨收 x.xx%」（幅度为正才标，除权日按交易所除权后昨收口径），蓝绿色卡片头。
   - **多策略共振**：当日被 ≥2 个策略命中的股票（始终按全部已注册策略统计），按策略数降序、成交额降序，每行附命中策略，橙色卡片头。
 - `uv run quant notify -s <策略名>` 切回单策略卡片模式：该策略卡 + 多策略共振卡；`-s all` 切回全策略模式：全部策略卡 + 多策略共振卡 + 5日复合共振卡。`--no-co` 会跳过共振类卡片；`-d` 指定交易日（默认最新）、`--dry-run` 只打印不发送
 - 附带的「5日复合共振（当日含 rise_shrink_pullback）」卡片：仅在 `-s all` 模式下跟随共振类卡片；当日命中 `rise_shrink_pullback`、且近 5 个交易日（含当日）命中过其他策略的股票，按其他策略数降序、成交额降序，行内列出策略名与命中日期（如 `rps_breakout(09-15、09-16)`），紫色卡片头
@@ -85,8 +87,8 @@ uv run quant notify          # 6. 飞书推送默认四张卡（可选）
 - 行情：`daily`（日线）、`adj_factor`（复权因子）、`daily_basic`（每日指标，含 `limit_status` 涨跌停状态）、`suspend_d`（停牌）、`stk_limit`（涨跌停价）、`index_daily`（指数日线，覆盖沪深300、上证指数、深证成指、创业板指、中证500、中证1000、科创50、北证50 共 8 个宽基指数，按指数逐只区间抓取；推荐闸门默认使用其中 7 个，不含北证50）
 - 参考：`stock_basic`（股票基础信息）、`trade_cal`（交易日历）、`namechange`（名称变更）
 - 新增：`stock_company`（上市公司基本信息）、`new_share`（IPO 新股列表）、`stk_holdertrade`（股东增减持，按公告日逐自然日抓取）
-- 派生：`limit_up_daily`（主板收盘涨停股）、`limit_down_daily`（主板收盘跌停股），由 `quant limit update` 从行情推导
-- 全库共 25 张表：13 张源表含 `ingest_log` + 10 张 `hit_*` + 2 张 `limit_*_daily`
+- 派生：`limit_up_daily`（主板收盘涨停股）、`limit_down_daily`（主板收盘跌停股）、`limit_up_streak_daily`（主板连板梯队，2 连板及以上、超 10 板按 10 记），由 `quant limit update` 从行情推导
+- 全库共 27 张表：13 张源表含 `ingest_log` + 11 张 `hit_*` + 3 张 `limit_*_daily`
 - `loader` 以 `stock_basic` 的 `ts_code` 为准过滤行情；Tushare 代码变更留下的旧代码别名（如 `000022.SZ`、`000043.SZ`、`300114.SZ`）不会进入行情面板
 
 ### 升级/补数据
@@ -108,7 +110,7 @@ uv run quant data update -t daily_basic --from-date 2020-01-01       # 补 limit
   -- 先备份：CREATE TABLE hit_xxx_bak AS SELECT * FROM hit_xxx;
   DROP TABLE `hit_xxx`;
   ```
-  然后执行 `uv run quant data init-db`，再按策略重算：`uv run quant hits update -s <策略> --from-date 2018-01-01`。`hit_limit_up_pullback` 默认起点为 2024-01-01，如需全历史显式传 2018-01-01。
+  然后执行 `uv run quant data init-db`，再按策略重算：`uv run quant hits update -s <策略> --from-date 2018-01-01`。`hit_limit_up_pullback` 默认起点为 2024-01-01、`hit_limit_up_cluster` 为 2025-01-01，如需全历史均显式传 2018-01-01。
 
 ## 夜间全量重建
 
@@ -127,7 +129,7 @@ uv run python tmp_scripts/rebuild_data.py --skip-truncate    # 中断后不清�
 - 脚本入口位于 `tmp_scripts/` 目录（已纳入版本管理）；重建编排逻辑在 `src/quant/maintenance.py`，便于测试与复用
 - 预计耗时约 2 小时（行情约 1.2 万次调用、150 次/分钟；股东增减持按自然日抓取、90 次/分钟）
 - 全量数据需预留数 GB MySQL 存储空间，请确认实例容量后再执行
-- 重建不会清空 `hit_*`、`limit_*_daily` 等派生表；源数据重拉后需按需重算：`uv run quant hits update -s all --from-date 2018-01-01`、`uv run quant limit update --from-date 2018-01-01`
+- 重建不会清空 `hit_*`、`limit_*_daily` 等派生表；源数据重拉后需按需重算：`uv run quant hits update -s all --from-date 2018-01-01`、`uv run quant limit update --from-date 2018-01-01`（`limit_up_streak_daily` 默认起点为 2025-01-01，需全历史同样显式传 2018-01-01）
 
 ## 策略参数
 
@@ -145,6 +147,7 @@ uv run python tmp_scripts/rebuild_data.py --skip-truncate    # 中断后不清�
 | `limit_up_tight_breakout` | 涨停后窄幅缩量整理 N 日再放量涨停 | 成交额 |
 | `resistance_breakout` | 70 日窄幅平台后放量长阳突破平台高点 | 涨幅 |
 | `limit_up_pullback` | 涨停后回调企稳，今日放量上涨的回马枪 | 量比 |
+| `limit_up_cluster` | 近5日涨停密集（≥2连板或≥3板）+ 昨日涨停 + 今日放量不封板 | 成交额 |
 
 - `configs/strategies/<策略名>.yaml`：策略参数（CLI 会自动读取同名文件）
 - `uv run quant list` 展示的是代码默认参数；实际生效值以 `configs/strategies/<策略名>.yaml` 为准

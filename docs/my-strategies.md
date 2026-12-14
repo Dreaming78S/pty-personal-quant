@@ -8,7 +8,7 @@
 - **价格口径**：形态、均线、动量等一律使用**后复权价**（`open/high/low/close`，等效分红再投资）；**涨停/跌停判定使用不复权真实价** `raw_close`，并与交易所除权后的昨收 `raw_pre_close` 比较（或直接使用 `up_limit/down_limit`）。不能拿前一日原始收盘价作基准，否则除权缺口会被误判为涨跌停。
 - **单位**：`amount` 为千元（Tushare 原始单位，策略内乘 1000 换算为元）；`circ_mv` 为万元；`vol` 为手。
 - **参数配置**：代码内为默认值，实际生效值取 `configs/strategies/<策略名>.yaml`；`params` 含义见各策略的参数表。
-- **修改参数后必须重算历史命中表**：`uv run quant hits update -s <策略名> --from-date 2018-01-01`（十张命中表默认从 2018 年开始统计；`limit_up_pullback` 例外，默认只从 2024-01-01 开始。详细流程见 README「策略变更标准操作流程」）。`quant select` 是实时计算，改完 yaml 立即生效、无需重算。
+- **修改参数后必须重算历史命中表**：`uv run quant hits update -s <策略名> --from-date 2018-01-01`（命中表默认从 2018 年开始统计；`limit_up_pullback` 默认从 2024-01-01、`limit_up_cluster` 默认从 2025-01-01 开始。详细流程见 README「策略变更标准操作流程」）。`quant select` 是实时计算，改完 yaml 立即生效、无需重算。
 - **暖机（warmup_days）**：引擎为每只股票在信号日之前额外加载的交易日数；信号日 T 实际可用的 K 线数为 `暖机 + 1`（含 T 当日）。行数不足时窗口值为 NaN、该日不产生信号。
 - **排序分与 rank**：每日命中股票按 `score` 降序编号为 `rank`。`score` 由策略的排序口径决定（多数为成交额），仅影响输出顺序与限量（`-n`），不影响是否命中。
 
@@ -26,6 +26,7 @@
 | 8 | `limit_up_tight_breakout` | 涨停后窄幅缩量整理 N 日再放量涨停 | 11 | 成交额 | `min_gap_days=4`, `max_gap_days=10`, `limit_pct=0.095`, `range_pct=0.10`, `daily_pct=0.04`, `cumulative_pct=0.05`, `shrink_avg_ratio=0.60`, `shrink_max_ratio=0.80`, `breakout_avg_vol_ratio=2.0`, `breakout_base_vol_ratio=1.5` |
 | 9 | `resistance_breakout` | 70 日窄幅平台后放量长阳突破平台高点 | 71 | 涨幅 | `lookback_days=70`, `min_peak_days=10`, `max_range_pct=25.0`, `breakout_ratio=0.0`, `min_change_pct=5.0`, `volume_ratio=1.8`, `volume_ma_period=5` |
 | 10 | `limit_up_pullback` | 涨停后回调企稳，今日放量上涨的回马枪 | 21 | 量比 | `limit_up_lookback_days=15`, `limit_up_day_volume_ratio_threshold=1.5`, `pullback_range_max=0.30`, `volume_shrinkage_ratio_threshold=0.5`, `support_ratio_threshold=0.85`, `resistance_ratio_threshold=1.15`, `selection_day_rise_threshold=0.02`, `selection_day_volume_ratio_threshold=1.5`, `enable_over_ma5=false` |
+| 11 | `limit_up_cluster` | 近 N 日涨停密集（≥N 连板或家数达标）+ 昨日涨停 + 今日放量不封板 | 6 | 成交额 | `window=5`, `streak_min_days=2`, `min_limit_up_days=3`, `vol_ratio=2.0` |
 
 > 注：yaml 覆盖了代码默认值的策略：`ma_volume`（`vol_ma=10`、`vol_ratio=1.8`）、`limit_up_shakeout`（`vol_ratio=1.5`）、`rise_shrink_pullback`（`rise_pct=20.0`、`vol_shrink=0.85`）、`limit_up_tight_breakout`（`max_gap_days=20`、`daily_pct=0.70`、`shrink_avg_ratio=0.80`、`breakout_base_vol_ratio=1.0`，且 `range_pct`/`cumulative_pct`/`shrink_max_ratio`/`breakout_avg_vol_ratio` 设为 `unlimited`）、`resistance_breakout`（`min_change_pct=3.0`、`volume_ratio=1.2`）；其余策略 yaml 与默认值一致。
 
@@ -477,6 +478,45 @@
 - `support_ratio_threshold` 调高 → 回调必须更贴近涨停收盘；`resistance_ratio_threshold` 调低 → 不允许反弹过高。
 - `selection_day_rise_threshold` / `selection_day_volume_ratio_threshold` 调大 → 信号日必须更强、更放量。
 - `enable_over_ma5=true` → 额外要求站上 MA5，信号更少。
+
+---
+
+## 11. LimitUpCluster — 涨停集群放量
+
+**定位**：捕捉连续打板后的分歧日——近 5 日涨停密集（存在连板或涨停家数 ≥3），昨日再度涨停，今日明显放量却未封板（也未跌停），在强势股的换手分歧中寻找接力或洗盘确认。
+
+### 参数
+
+| 参数 | 类型 | 默认 | 含义 | 说明 |
+|---|---|---|---|---|
+| `window` | int | 5 | 集群与均量回看窗口 | 信号日 T 的前 `window` 个交易日（T-1..T-window）；集群判定与放量均量基准共用 |
+| `streak_min_days` | int | 2 | 连板长度下限 | 窗口内存在 ≥N 连板即满足集群条件 |
+| `min_limit_up_days` | int | 3 | 涨停家数下限 | 窗口内涨停家数 ≥N 也满足集群条件（与连板条件**取或**；涨停不必相邻） |
+| `vol_ratio` | float | 2.0 | 放量倍数 | `vol(T) >= vol_ratio × mean(vol[T-window..T-1])`（均量不含 T；**成交量**口径，非成交额） |
+
+### 选股条件（T 为信号日）
+
+1. **涨停集群**（窗口 T-1..T-window，满足其一）：
+   - 存在 ≥ `streak_min_days`（默认 2）的连板。“存在2/3/4/5连板”四个条件的并集等价于“存在 ≥2 连板”——更长连板必含一个 2 连板，故默认参数下四项自动全覆盖；
+   - 或窗口内涨停家数 ≥ `min_limit_up_days`（默认 3）。
+2. **昨日涨停**：`raw_close(T-1) >= up_limit(T-1) - 1e-9`。
+3. **今日不封板**：T 不涨停且不跌停（当日涨跌不限，只要收盘不是涨跌停）。
+4. **今日放量**：`vol(T) >= vol_ratio × mean(vol[T-window..T-1])`（边界闭合：恰好 2 倍均量也算）。
+
+### 说明
+
+- 暖机 = `window + 1` = 6。
+- 排序：成交额。
+- 涨停/跌停判定使用 `stk_limit.up_limit / down_limit` 交易所精确价（不复权 `raw_close`），不用涨幅阈值；涨停价缺失的交易日不视为涨停（与 `limit_up_shakeout`、`limit_up_daily` 同口径）。
+- 连板按该股票面板中相邻 K 线判定：停牌日没有 K 线，不占窗口（与 `limit_up_tight_breakout` 同一约定）。
+- 命中表 `hit_limit_up_cluster` 使用通用列（`score` 为成交额、`rank` 按其降序），默认只从 **2025-01-01** 开始记录；需要全历史显式传 `--from-date 2018-01-01`。
+
+### 调参影响
+
+- `streak_min_days` 调大（如 3）→ 只认 3 连板以上的集群，信号大幅减少；保持 2 即“存在2/3/4/5连板”并集口径。
+- `min_limit_up_days` 调大 → 要求更密集的打板节奏；调成 1 时集群条件实际退化为“昨日涨停即可”。
+- `vol_ratio` 调大 → 只保留分歧更剧烈的放量日；`window` 调大 → 集群与均量基准同时拉长（暖机 +1）。
+- 条件(1)两个子条件取或：只想要连板口径时把 `min_limit_up_days` 提到 `window`，只想要家数口径时把 `streak_min_days` 视作关闭（当前无独立开关，如需可加）。
 
 ---
 
