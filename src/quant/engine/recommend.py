@@ -34,6 +34,7 @@ STRATEGY_NAMES_ZH = {
     "limit_up_tight_breakout": "涨停后窄幅突破",
     "resistance_breakout": "阻力位突破",
     "limit_up_pullback": "涨停回马枪",
+    "limit_up_cluster": "涨停集群",
 }
 
 TIER_PRIMARY = "重点"

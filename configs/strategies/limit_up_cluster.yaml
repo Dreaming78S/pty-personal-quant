@@ -1,0 +1,20 @@
+strategy: limit_up_cluster
+
+# 策略：近 N 日涨停密集（存在 >= streak_min_days 连板或涨停家数达标）
+# + 昨日涨停 + 今日不涨停不跌停且放量。
+# 涨停/跌停判定使用 stk_limit.up_limit / down_limit 交易所精确价，
+# 缺失的交易日不视为涨停/跌停。
+# streak_min_days=2 时“存在2/3/4/5连板”四个条件等价于“存在 >=2 连板”。
+# 该策略的命中表默认从 2025-01-01 开始记录。
+params:
+  # 集群与均量回看窗口：信号日 T 的前 window 个交易日（T-1..T-window）。
+  window: 5
+
+  # 窗口内存在 >= N 连板即满足集群条件（与涨停家数条件取或）。
+  streak_min_days: 2
+
+  # 窗口内涨停家数下限（与连板条件取或）。
+  min_limit_up_days: 3
+
+  # 信号日成交量 >= 前 window 个交易日（不含信号日）均量 × 该倍数。
+  vol_ratio: 2.0

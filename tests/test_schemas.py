@@ -436,12 +436,14 @@ def test_hit_tables_cover_all_strategies():
                                       "rise_shrink_pullback",
                                       "limit_up_tight_breakout",
                                       "resistance_breakout",
-                                      "limit_up_pullback")
+                                      "limit_up_pullback",
+                                      "limit_up_cluster")
     assert set(schemas.HIT_TABLES) == {
         "hit_ma_volume", "hit_turtle_trade", "hit_high_tight_flag",
         "hit_limit_up_shakeout", "hit_uptrend_limit_down", "hit_rps_breakout",
         "hit_rise_shrink_pullback", "hit_limit_up_tight_breakout",
         "hit_resistance_breakout", "hit_limit_up_pullback",
+        "hit_limit_up_cluster",
     }
 
 
@@ -616,7 +618,8 @@ def test_limit_tables_cover_up_and_down():
         ("limit_up_daily", "up"),
         ("limit_down_daily", "down"),
     )
-    assert set(schemas.LIMIT_TABLES) == {"limit_up_daily", "limit_down_daily"}
+    assert set(schemas.LIMIT_TABLES) == {"limit_up_daily", "limit_down_daily",
+                                         "limit_up_streak_daily"}
     assert set(schemas.TABLES) & set(schemas.LIMIT_TABLES) == set()
     assert set(schemas.HIT_TABLES) & set(schemas.LIMIT_TABLES) == set()
 
@@ -637,6 +640,23 @@ def test_limit_table_columns_and_ddl_shape():
     down = schemas.LIMIT_TABLES["limit_down_daily"]
     assert "limit_price DECIMAL(12,4) NOT NULL COMMENT '跌停价'" in down.ddl
     assert "主板跌停股" in down.ddl
+
+
+def test_limit_streak_table_columns_and_ddl_shape():
+    spec = schemas.LIMIT_TABLES["limit_up_streak_daily"]
+    assert spec.columns == schemas.LIMIT_STREAK_COLUMNS
+    assert schemas.columns_of("limit_up_streak_daily") == list(
+        schemas.LIMIT_STREAK_COLUMNS)
+    assert schemas.date_column("limit_up_streak_daily") == "trade_date"
+    assert "PRIMARY KEY (ts_code, trade_date)" in spec.ddl
+    assert "KEY idx_trade_date (trade_date)" in spec.ddl
+    assert "streak INT NOT NULL" in spec.ddl
+    assert "超过10板按10记" in spec.ddl
+    assert "主板连板梯队" in spec.ddl
+    # 连板梯队是 limit_up_daily 的精简派生视图，不含价格明细列。
+    assert "raw_open" not in spec.columns
+    assert "limit_price" not in spec.columns
+    assert "total_mv" not in spec.columns
 
 
 def test_create_limit_tables_executes_all_ddls(monkeypatch):

@@ -298,6 +298,7 @@ HIT_STRATEGIES: tuple[str, ...] = (
     "ma_volume", "turtle_trade", "high_tight_flag", "limit_up_shakeout",
     "uptrend_limit_down", "rps_breakout", "rise_shrink_pullback",
     "limit_up_tight_breakout", "resistance_breakout", "limit_up_pullback",
+    "limit_up_cluster",
 )
 
 HIT_COLUMNS: tuple[str, ...] = (
@@ -528,6 +529,40 @@ LIMIT_DIRECTIONS: tuple[tuple[str, str], ...] = (
 )
 
 
+# 连板梯队统计表：limit_up_daily 的派生视图，只记收盘 2 连板及以上，
+# 超过 10 板按 10 记（真实连板数保留在 limit_up_daily.streak）。
+LIMIT_STREAK_TABLE = "limit_up_streak_daily"
+
+LIMIT_STREAK_COLUMNS: tuple[str, ...] = (
+    "ts_code", "trade_date", "streak", "name", "industry",
+    "raw_close", "pct_chg", "amount", "vol", "turnover_rate",
+    "circ_mv", "is_one_word",
+)
+
+
+def _limit_streak_ddl() -> str:
+    return """
+CREATE TABLE IF NOT EXISTS `limit_up_streak_daily` (
+  ts_code VARCHAR(12) NOT NULL COMMENT 'TS代码',
+  trade_date CHAR(8) NOT NULL COMMENT '交易日期',
+  streak INT NOT NULL COMMENT '连续涨停交易日数(含当日),2-10,超过10板按10记',
+  name VARCHAR(32) COMMENT '股票名称(回填时快照)',
+  industry VARCHAR(32) COMMENT '所属行业(回填时快照)',
+  raw_close DECIMAL(12,4) NOT NULL COMMENT '不复权收盘价',
+  pct_chg DECIMAL(10,4) COMMENT '涨跌幅%',
+  amount DECIMAL(20,4) COMMENT '成交额(千元)',
+  vol DECIMAL(20,2) COMMENT '成交量(手)',
+  turnover_rate DECIMAL(16,6) COMMENT '换手率%',
+  circ_mv DECIMAL(20,4) COMMENT '流通市值(万元)',
+  is_one_word TINYINT NOT NULL DEFAULT 0 COMMENT '是否一字涨停(开盘至收盘全天封死)',
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP COMMENT '首次入库时间',
+  updated_at DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+  PRIMARY KEY (ts_code, trade_date),
+  KEY idx_trade_date (trade_date)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='主板连板梯队(收盘2连板及以上,超10板按10记)'
+"""
+
+
 def _limit_ddl(table: str, direction: str) -> str:
     if direction not in ("up", "down"):
         raise ValueError(f"未知涨跌停方向：{direction}")
@@ -577,6 +612,12 @@ LIMIT_TABLES: dict[str, TableSpec] = {
     )
     for table, direction in LIMIT_DIRECTIONS
 }
+LIMIT_TABLES[LIMIT_STREAK_TABLE] = TableSpec(
+    name=LIMIT_STREAK_TABLE,
+    columns=LIMIT_STREAK_COLUMNS,
+    ddl=_limit_streak_ddl(),
+    date_column="trade_date",
+)
 
 def columns_of(table: str) -> list[str]:
     if table in HIT_TABLES:

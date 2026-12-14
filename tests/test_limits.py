@@ -103,6 +103,11 @@ def test_build_limit_frames_filters_board_st_new_and_suspended(monkeypatch):
     assert set(zip(down["ts_code"], down["trade_date"])) == {
         ("000001.SZ", "20240102"), ("000001.SZ", "20240103"),
     }
+    # 连板梯队只收 2 连板及以上：600000 第 2 日、600005 第 4 日的 2 连板。
+    ladder = frames["limit_up_streak_daily"]
+    assert set(zip(ladder["ts_code"], ladder["trade_date"])) == {
+        ("600000.SH", "20240103"), ("600005.SH", "20240105"),
+    }
 
 
 def test_build_limit_frames_sets_limit_price_one_word_and_streak(monkeypatch):
@@ -145,6 +150,44 @@ def test_build_limit_rows_rejects_unknown_direction(monkeypatch):
         limits.build_limit_rows(make_market(), "sideways", RANK_OF)
 
 
+def test_build_limit_frames_streak_table_capped_and_filtered(monkeypatch):
+    """梯队表口径：首板不进表；2..10 板如实记录；超过 10 板按 10 记。"""
+    patch_names(monkeypatch)
+    days = [f"202401{i:02d}" for i in range(1, 13)]
+    rank_of = {d: i for i, d in enumerate(days)}
+    rows = []
+    for i, day in enumerate(days):
+        rows.append(_bar("600100.SH", day, up=1, one_word=(i == 0)))
+        rows.append(_bar("600200.SH", day, up=1 if i < 2 else 0))
+        rows.append(_bar("600300.SH", day, up=1 if i == 0 else 0))
+    market = pd.DataFrame(rows)
+
+    frames = limits.build_limit_frames(market, rank_of)
+    ladder = frames["limit_up_streak_daily"]
+
+    assert list(ladder.columns) == list(schemas.LIMIT_STREAK_COLUMNS)
+    by_day = {(row.ts_code, row.trade_date): row.streak
+              for row in ladder.itertuples()}
+    # 首板（1 连板）不进表。
+    assert ("600300.SH", days[0]) not in by_day
+    assert ("600100.SH", days[0]) not in by_day
+    # 2 连板进表。
+    assert by_day[("600200.SH", days[1])] == 2
+    # 12 连板：第 2..10 天记 2..10，第 11、12 天按上限 10 记。
+    assert [by_day[("600100.SH", d)] for d in days[1:10]] == list(
+        range(2, 11))
+    assert by_day[("600100.SH", days[10])] == 10
+    assert by_day[("600100.SH", days[11])] == 10
+    # 梯队表是 limit_up_daily 的子集，口径一致。
+    up = frames["limit_up_daily"]
+    assert set(zip(ladder["ts_code"], ladder["trade_date"])) <= set(
+        zip(up["ts_code"], up["trade_date"]))
+    # limit_up_daily 保留真实连板数，封顶只发生在梯队表。
+    up_by_day = {(row.ts_code, row.trade_date): row.streak
+                 for row in up.itertuples()}
+    assert up_by_day[("600100.SH", days[11])] == 12
+
+
 def _patch_fill(monkeypatch, watermark=None, dates=("20240102", "20240103"),
                 latest="20240105"):
     captured = {"upserts": [], "watermarks": [], "loads": [], "deletes": []}
@@ -171,36 +214,40 @@ def _patch_fill(monkeypatch, watermark=None, dates=("20240102", "20240103"),
     return captured
 
 
-def test_fill_limits_writes_both_tables_and_watermarks(monkeypatch):
+def test_fill_limits_writes_all_tables_and_watermarks(monkeypatch):
     captured = _patch_fill(monkeypatch)
 
     result = limits.fill_limits(from_date="20240102", to_date="20240103")
 
-    assert result == {"limit_up_daily": 3, "limit_down_daily": 2}
+    assert result == {"limit_up_daily": 3, "limit_down_daily": 2,
+                      "limit_up_streak_daily": 1}
     assert [table for table, _, _ in captured["upserts"]] == [
-        "limit_up_daily", "limit_down_daily"]
+        "limit_up_daily", "limit_down_daily", "limit_up_streak_daily"]
     for table, df, columns in captured["upserts"]:
-        assert columns == list(schemas.LIMIT_COLUMNS)
+        assert columns == list(schemas.columns_of(table))
         assert set(df["trade_date"]) <= {"20240102", "20240103"}
         assert len(df) == result[table]
     assert captured["watermarks"] == [
         ("limit_up_daily", "20240103"),
         ("limit_down_daily", "20240103"),
+        ("limit_up_streak_daily", "20240103"),
     ]
-    assert len(captured["deletes"]) == 2
+    assert len(captured["deletes"]) == 3
     assert captured["deletes"][0][1] == ("20240102", "20240103")
 
 
-def test_fill_limits_defaults_to_20180101_without_watermark(monkeypatch):
-    calls = {}
+def test_fill_limits_uses_per_table_default_start(monkeypatch):
+    starts = []
     _patch_fill(monkeypatch)
+    monkeypatch.setattr(limits.loader, "resolve_trade_date",
+                        lambda date=None: "20260110")
     monkeypatch.setattr(limits.ingest, "trade_dates_between",
-                        lambda start, end: calls.update(start=start, end=end)
-                        or ["20240102"])
+                        lambda start, end: starts.append(start) or [])
 
     limits.fill_limits()
 
-    assert calls == {"start": limits.DEFAULT_START, "end": "20240105"}
+    # 涨跌停表默认 2018-01-01；连板梯队表默认 2025-01-01。
+    assert starts == ["20180101", "20180101", "20250101"]
 
 
 def test_fill_limits_resumes_from_watermark(monkeypatch):
@@ -224,11 +271,13 @@ def test_fill_limits_advances_watermark_without_rows(monkeypatch):
 
     result = limits.fill_limits(from_date="20240108")
 
-    assert result == {"limit_up_daily": 0, "limit_down_daily": 0}
+    assert result == {"limit_up_daily": 0, "limit_down_daily": 0,
+                      "limit_up_streak_daily": 0}
     assert captured["upserts"] == []
     assert captured["watermarks"] == [
         ("limit_up_daily", "20240108"),
         ("limit_down_daily", "20240108"),
+        ("limit_up_streak_daily", "20240108"),
     ]
 
 
@@ -242,6 +291,7 @@ def test_fill_limits_keeps_watermark_monotonic(monkeypatch):
     assert captured["watermarks"] == [
         ("limit_up_daily", "20240104"),
         ("limit_down_daily", "20240104"),
+        ("limit_up_streak_daily", "20240104"),
     ]
 
 

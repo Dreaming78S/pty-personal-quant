@@ -8,6 +8,17 @@ from quant.engine.loader import UniverseFilters
 
 DEFAULT_START = "20180101"
 
+# 个别派生表默认起始日期（未列出的沿用 DEFAULT_START）。
+# limit_up_streak_daily 默认回填 2025-01-01 以来；
+# 如需更早历史，显式传 --from-date 2018-01-01。
+TABLE_START_DATES = {
+    schemas.LIMIT_STREAK_TABLE: "20250101",
+}
+
+# 连板梯队表口径：只记 2 连板及以上，超过 STREAK_TABLE_MAX 按上限记。
+STREAK_TABLE_MIN = 2
+STREAK_TABLE_MAX = 10
+
 # 有界回看：连板数按交易日历累计，A 股实际最长连板约 30-40 个交易日，
 # 60 日窗口 + 20 日缓冲足够；跨越面板起点的连板会从 1 重数（可接受）。
 STREAK_WARMUP_DAYS = 80
@@ -115,11 +126,26 @@ def _rows_for(market: pd.DataFrame, direction: str, event: pd.Series,
     return rows[list(schemas.LIMIT_COLUMNS)]
 
 
+def _streak_rows_for(up_rows: pd.DataFrame) -> pd.DataFrame:
+    """从 limit_up_daily 帧派生连板梯队行：streak >= 2，超上限按上限记。
+
+    行筛选已物化独立帧（pandas 3 CoW），改列不会影响原涨停帧。
+    """
+    columns = schemas.columns_of(schemas.LIMIT_STREAK_TABLE)
+    if up_rows.empty:
+        return pd.DataFrame(columns=columns)
+    rows = up_rows[up_rows["streak"] >= STREAK_TABLE_MIN]
+    if rows.empty:
+        return pd.DataFrame(columns=columns)
+    rows["streak"] = rows["streak"].clip(upper=STREAK_TABLE_MAX).astype(int)
+    return rows[columns]
+
+
 def build_limit_frames(market: pd.DataFrame,
                        rank_of: dict[str, int] | None = None
                        ) -> dict[str, pd.DataFrame]:
-    """从行情面板生成涨停/跌停两张派生表的数据。"""
-    empty = {table: pd.DataFrame(columns=schemas.LIMIT_COLUMNS)
+    """从行情面板生成涨停/跌停/连板梯队三张派生表的数据。"""
+    empty = {table: pd.DataFrame(columns=schemas.columns_of(table))
              for table in schemas.LIMIT_TABLES}
     if market.empty:
         return empty
@@ -136,6 +162,8 @@ def build_limit_frames(market: pd.DataFrame,
         streak = _streak_series(market, event, rank_of)
         frames[table] = _rows_for(market, direction, event, streak,
                                   names, industries)
+    frames[schemas.LIMIT_STREAK_TABLE] = _streak_rows_for(
+        frames["limit_up_daily"])
     return frames
 
 
@@ -149,16 +177,18 @@ def build_limit_rows(market: pd.DataFrame, direction: str,
 
 def fill_limits(from_date: str | None = None,
                 to_date: str | None = None) -> dict[str, int]:
-    """回填/增量写入 limit_up_daily、limit_down_daily，返回各表写入行数。
+    """回填/增量写入 limit_up_daily、limit_down_daily、limit_up_streak_daily。
 
-    起始日期取 from_date、已有水位线、DEFAULT_START 三者中最先可用的；
+    起始日期取 from_date、已有水位线、各表默认起点（DEFAULT_START，
+    limit_up_streak_daily 为 2025-01-01）中最先可用的；
     显式指定 from_date 视为重算：先清空区间旧数据再写入。水位线只前进。
     """
     end_cap = to_date or loader.resolve_trade_date()
     plans = []
     for table in schemas.LIMIT_TABLES:
         watermark = ingest.get_watermark(table)
-        start = from_date or watermark or DEFAULT_START
+        start = (from_date or watermark
+                 or TABLE_START_DATES.get(table, DEFAULT_START))
         dates = (ingest.trade_dates_between(start, end_cap)
                  if start <= end_cap else [])
         plans.append((table, watermark, dates))
@@ -181,7 +211,8 @@ def fill_limits(from_date: str | None = None,
         if not dates:
             results[table] = 0
             continue
-        detail = frames.get(table, pd.DataFrame(columns=schemas.LIMIT_COLUMNS))
+        columns = schemas.columns_of(table)
+        detail = frames.get(table, pd.DataFrame(columns=columns))
         latest = (detail[detail["trade_date"].isin(dates)].copy()
                   if not detail.empty else detail)
         if from_date:
@@ -191,8 +222,7 @@ def fill_limits(from_date: str | None = None,
                        (dates[0], dates[-1]))
         written = 0
         if not latest.empty:
-            written = db.upsert_df(table, latest,
-                                   columns=list(schemas.LIMIT_COLUMNS))
+            written = db.upsert_df(table, latest, columns=columns)
         ingest.set_watermark(table, max(watermark or "", dates[-1]))
         results[table] = written
     return results

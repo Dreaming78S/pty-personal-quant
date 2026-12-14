@@ -126,7 +126,8 @@ def test_fill_hits_uses_per_strategy_default_start(monkeypatch):
     monkeypatch.setattr(hits.loader, "resolve_trade_date",
                         lambda date=None: "20250110")
     for name, expected in (("resistance_breakout", "20180101"),
-                           ("limit_up_pullback", "20240101")):
+                           ("limit_up_pullback", "20240101"),
+                           ("limit_up_cluster", "20250101")):
         calls = {}
         monkeypatch.setattr(hits.ingest, "trade_dates_between",
                             lambda start, end: calls.update(start=start, end=end)

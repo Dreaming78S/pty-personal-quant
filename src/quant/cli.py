@@ -137,10 +137,10 @@ def hits_update(
 @limit_app.command("update")
 def limit_update(
     from_date: str = typer.Option(None, "--from-date",
-                                  help="起始日期（指定时先清空区间再重算），缺省从水位线或 2018-01-01 续跑"),
+                                  help="起始日期（指定时先清空区间再重算），缺省从水位线或默认起点（2018-01-01，连板梯队表 2025-01-01）续跑"),
     to_date: str = typer.Option(None, "--to-date", help="结束日期，缺省最新交易日"),
 ) -> None:
-    """回填/增量写入主板涨停、跌停股表 limit_up_daily、limit_down_daily。"""
+    """回填/增量写入主板涨停、跌停股表与连板梯队表 limit_up_daily、limit_down_daily、limit_up_streak_daily。"""
     from quant.engine import limits
     from quant.utils.dates import to_yyyymmdd
     from quant.utils.logging import setup_logging

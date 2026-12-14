@@ -12,10 +12,11 @@ from quant.strategies.base import get_strategy, list_strategies, load_strategy_c
 
 DEFAULT_START = "20180101"
 # 个别策略的默认起始日期（未列出的沿用 DEFAULT_START）。
-# limit_up_pullback 默认回填 2024-01-01 以来；
-# 如需全历史，显式传 --from-date 2018-01-01。
+# limit_up_pullback 默认回填 2024-01-01、limit_up_cluster 默认回填
+# 2025-01-01 以来；如需全历史，显式传 --from-date 2018-01-01。
 STRATEGY_START_DATES = {
     "limit_up_pullback": "20240101",
+    "limit_up_cluster": "20250101",
 }
 _WINDOWS = (3, 5, 10)
 DEFAULT_FILTERS = UniverseFilters(allowed_boards=("main",))
