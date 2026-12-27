@@ -1,0 +1,326 @@
+"""涨停洗盘实盘 A+B 共享资金复利回测的离线测试。"""
+import importlib.util
+from pathlib import Path
+
+import pandas as pd
+import pytest
+
+from quant.engine import shakeout_live as live
+from quant.research import shakeout_live_compound as lc
+from quant.research.shakeout_compound import Account
+
+DATE = "20261225"
+DAYS = ["20261230", "20261231", "20260105", "20260106", "20260107", "20260108"]
+
+
+def no_break_flags(work, eligible=None, cache_only=True, hf_fallback=True):
+    high = pd.to_numeric(work["t_high_raw"], errors="coerce")
+    limit = pd.to_numeric(work["t_up_limit"], errors="coerce")
+    close = pd.to_numeric(work["t_close_raw"], errors="coerce")
+    known = high.gt(0) & limit.gt(0)
+    touched = known & high.ge(limit - 1e-6)
+    sealed = touched & close.ge(limit - 1e-6)
+    result = pd.DataFrame(index=work.index)
+    result["t_board_touch"] = touched.astype("boolean").where(known)
+    result["t_full_bars"] = 0
+    result["t_board_status"] = "未触板"
+    result["passed_board_break"] = False
+    result["passed_board_intact"] = ~touched | sealed
+    return result
+
+
+def stock(i, **changes):
+    return dict(dict(
+        hit_date=DATE, buy_date="20261228", ts_code=f"{i:06d}.SZ", name=f"股票{i}",
+        t_open_raw=10.5, t_high_raw=10.6, t_low_raw=10.0, t_close_raw=10.2,
+        t_up_limit=11.0, volume=150.0, prev_volume=100.0, amount=100000.0,
+        turnover_rate=14.9, factor=1.0, prev_close=10.0, prev_factor=1.0,
+        t1_open_raw=10.10, t1_up_limit=11.0,
+    ), **changes)
+
+
+def test_classify_matches_live_card(monkeypatch):
+    rows = pd.DataFrame([stock(i, volume=400) for i in range(6)] +
+                        [stock(i, amount=500000, volume=500) for i in range(6, 11)])
+    monkeypatch.setattr(live, "board_break_flags", no_break_flags)
+    expected = live.classify(rows, DATE)
+    actual = lc.classify_rows(rows, DATE, flags_fn=no_break_flags)
+    assert actual.group.tolist() == expected.group.tolist()
+    assert actual.group.value_counts().to_dict() == {"A": 3, "超额": 3, "B": 5}
+    assert actual[actual.group == "B"].ts_code.tolist() == rows.ts_code[6:].tolist()
+
+
+def test_b_gap_inclusive_and_capped_by_seed():
+    rows = []
+    for i, open_raw in enumerate([9.55, 9.92, 9.50, 10.0, 9.80, 9.70, 9.90]):
+        rows.append(stock(i, amount=500000, t_close_raw=10.0, prev_close=10.0,
+                          t1_open_raw=open_raw))
+    orders, stats = lc.prepare_live_orders(
+        pd.DataFrame(rows), flags_fn=no_break_flags, cache_only=True)
+    assert stats["b_pool"] == 7 and stats["b_gap_passed"] == 5
+    assert stats["b_selected"] == 3
+    assert orders.group.tolist() == ["B", "B", "B"]
+    assert orders.ts_code.is_unique
+
+
+def test_order_limits_for_a_and_b_rounding():
+    a = stock(1, t1_open_raw=10.05, t1_up_limit=11.0)
+    b1 = stock(2, amount=500000, t_close_raw=13.5, prev_close=13.2, t_low_raw=13.3,
+               t1_open_raw=13.29, t1_up_limit=13.35)
+    b2 = stock(3, amount=500000, t_close_raw=13.5, prev_close=13.2, t_low_raw=13.3,
+               t1_open_raw=13.29, t1_up_limit=20.0)
+    orders, stats = lc.prepare_live_orders(
+        pd.DataFrame([a, b1, b2]), flags_fn=no_break_flags, cache_only=True)
+    by_code = orders.set_index("ts_code")
+    assert by_code.loc["000001.SZ", "group"] == "A"
+    assert by_code.loc["000001.SZ", "buy_limit_raw"] == pytest.approx(11.0)
+    assert by_code.loc["000002.SZ", "buy_limit_raw"] == pytest.approx(13.35)
+    assert by_code.loc["000003.SZ", "buy_limit_raw"] == pytest.approx(13.42)
+    assert lc.b_limit_price(13.29, 13.35) == pytest.approx(13.35)
+    assert lc.round_target(10.01) == pytest.approx(10.43)
+    assert lc.round_target(10.00) == pytest.approx(10.41)
+
+
+def prices_for(codes, days, open_prices=None, close_prices=None, highs=None,
+               lows=None, down_limits=None, ups=None, suspended=None, factors=None):
+    rows = []
+    for code in codes:
+        for i, day in enumerate(days):
+            op = (open_prices or {}).get((code, day), 10.0)
+            cl = (close_prices or {}).get((code, day), op)
+            hi = (highs or {}).get((code, day), max(op, cl))
+            lo = (lows or {}).get((code, day), min(op, cl))
+            dl = (down_limits or {}).get((code, day), 9.0)
+            ul = (ups or {}).get((code, day), 11.0)
+            af = (factors or {}).get((code, day), 1.0)
+            rows.append(dict(ts_code=code, trade_date=day, open=op, high=hi, low=lo,
+                             close=cl, up_limit=ul, down_limit=dl, adj_factor=af,
+                             suspended=bool((suspended or {}).get((code, day), False))))
+    return pd.DataFrame(rows)
+
+
+def order(code, group="A", buy_day=0, limit=11.0, **changes):
+    return dict(dict(
+        hit_date="20261229", buy_date=DAYS[buy_day], ts_code=code, name=code,
+        group=group, buy_limit_raw=limit, entry_gap=-0.02, volume_ratio=2.0,
+        amount_yi=2.0, turnover_rate=5.0, t_board_status="未触板"), **changes)
+
+
+def free(**kwargs):
+    return Account(commission=0.0, min_commission=0.0, transfer=0.0, stamp=0.0, **kwargs)
+
+
+def test_limit_order_reserves_at_limit_but_fills_at_open():
+    prices = prices_for(["000001.SZ"], DAYS[:2], open_prices={("000001.SZ", DAYS[0]): 10.0},
+                        close_prices={("000001.SZ", DAYS[0]): 10.0})
+    daily, trades, skipped = lc.simulate_live(
+        DAYS[:2], pd.DataFrame([order("000001.SZ", limit=11.0)]), prices, free())
+    assert trades.股数.tolist() == [2700]  # 30000 / (11*100) 向下取整
+    assert trades.成交价.tolist() == [10.0]
+    assert trades.委托限价.tolist() == [11.0]
+    assert daily.现金.iloc[0] == pytest.approx(173000.0)
+    assert skipped.empty
+
+
+def test_a_uses_cash_before_b_even_if_b_sorts_first():
+    prices = prices_for(["000001.SZ", "000002.SZ"], DAYS[:1])
+    prices.loc[prices.ts_code == "000002.SZ", ["open", "high", "low", "close"]] = 20.0
+    orders = pd.DataFrame([
+        order("000002.SZ", group="B", limit=21.0),
+        order("000001.SZ", group="A", limit=11.0),
+    ])
+    daily, trades, skipped = lc.simulate_live(
+        DAYS[:1], orders, prices, free(capital=40000.0, ratio=0.75))
+    assert trades["组别"].tolist() == ["A", "B"]
+    assert trades.股数.tolist() == [2700, 600]
+    assert daily.现金.iloc[0] == pytest.approx(1000.0)
+    assert skipped.empty
+
+
+def test_open_at_limit_is_allowed_for_a():
+    prices = prices_for(["000001.SZ"], DAYS[:1],
+                        open_prices={("000001.SZ", DAYS[0]): 11.0},
+                        close_prices={("000001.SZ", DAYS[0]): 11.0})
+    daily, trades, skipped = lc.simulate_live(
+        DAYS[:1], pd.DataFrame([order("000001.SZ", limit=11.0)]), prices, free())
+    assert trades.成交价.tolist() == [11.0]
+    assert skipped.empty
+
+
+def test_held_stock_is_not_added_again():
+    prices = prices_for(["000001.SZ"], DAYS[:3])
+    orders = pd.DataFrame([
+        order("000001.SZ", group="A", buy_day=0),
+        order("000001.SZ", group="B", buy_day=1, limit=10.5),
+    ])
+    _, trades, skipped = lc.simulate_live(DAYS[:3], orders, prices, free())
+    assert len(trades) == 1
+    assert skipped.原因.tolist() == ["已持有"]
+
+
+def test_target_rounded_up_and_intraday_touch():
+    prices = prices_for(["000001.SZ"], DAYS[:4], open_prices={
+        ("000001.SZ", DAYS[0]): 10.01, ("000001.SZ", DAYS[1]): 10.42,
+        ("000001.SZ", DAYS[2]): 10.42, ("000001.SZ", DAYS[3]): 10.42,
+    }, close_prices={
+        ("000001.SZ", DAYS[0]): 10.0, ("000001.SZ", DAYS[1]): 10.2,
+        ("000001.SZ", DAYS[2]): 10.3, ("000001.SZ", DAYS[3]): 10.2,
+    }, highs={
+        ("000001.SZ", DAYS[1]): 10.42, ("000001.SZ", DAYS[2]): 10.43,
+        ("000001.SZ", DAYS[3]): 10.5,
+    })
+    _, trades, _ = lc.simulate_live(
+        DAYS[:4], pd.DataFrame([order("000001.SZ")]), prices, free())
+    assert trades.止盈目标价.tolist() == pytest.approx([10.43])
+    assert trades.卖出日.tolist() == [DAYS[2]]
+    assert trades.卖出方式.tolist() == ["T+3 盘中"]
+    assert trades.卖出价.tolist() == pytest.approx([10.43])
+
+
+def test_corporate_action_adjusts_target_and_execution_price():
+    code = "000001.SZ"
+    factors = {(code, DAYS[0]): 1.0, (code, DAYS[1]): 2.0, (code, DAYS[2]): 2.0}
+    prices = prices_for([code], DAYS[:3],
+                        open_prices={(code, DAYS[0]): 10.0, (code, DAYS[1]): 5.0,
+                                     (code, DAYS[2]): 5.0},
+                        close_prices={(code, DAYS[0]): 10.0, (code, DAYS[1]): 5.0,
+                                      (code, DAYS[2]): 5.21},
+                        highs={(code, DAYS[0]): 10.0, (code, DAYS[1]): 5.0,
+                               (code, DAYS[2]): 5.21},
+                        lows={(code, DAYS[0]): 10.0, (code, DAYS[1]): 5.0,
+                              (code, DAYS[2]): 5.0},
+                        down_limits={(code, d): 4.5 for d in DAYS[:3]},
+                        factors=factors)
+    _, trades, _ = lc.simulate_live(
+        DAYS[:3], pd.DataFrame([order(code)]), prices, free())
+    assert lc.target_price_for_day(10.41, 2.0) == pytest.approx(5.21)
+    assert trades.止盈目标价.tolist() == pytest.approx([10.41])
+    assert trades.买入复权因子.tolist() == pytest.approx([1.0])
+    assert trades.卖出复权因子.tolist() == pytest.approx([2.0])
+    assert trades.卖出价.tolist() == pytest.approx([5.21])
+    assert trades.复权卖出价.tolist() == pytest.approx([10.42])
+    assert trades.卖出方式.tolist() == ["T+3 盘中"]
+    assert trades.净收益率.tolist() == pytest.approx([0.042])
+
+
+def test_corporate_action_avoids_false_big_loss_on_mark_and_close():
+    code = "000001.SZ"
+    prices = prices_for(
+        [code], DAYS[:4],
+        open_prices={(code, DAYS[0]): 10.0, (code, DAYS[1]): 5.0,
+                     (code, DAYS[2]): 5.0, (code, DAYS[3]): 5.05},
+        close_prices={(code, DAYS[0]): 10.0, (code, DAYS[1]): 5.0,
+                      (code, DAYS[2]): 5.0, (code, DAYS[3]): 5.05},
+        highs={(code, DAYS[0]): 10.0, (code, DAYS[1]): 5.0,
+               (code, DAYS[2]): 5.0, (code, DAYS[3]): 5.05},
+        lows={(code, DAYS[0]): 10.0, (code, DAYS[1]): 5.0,
+              (code, DAYS[2]): 5.0, (code, DAYS[3]): 5.0},
+        down_limits={(code, d): 4.5 for d in DAYS[:4]},
+        factors={(code, DAYS[0]): 1.0, (code, DAYS[1]): 2.0,
+                 (code, DAYS[2]): 2.0, (code, DAYS[3]): 2.0})
+    daily, trades, _ = lc.simulate_live(
+        DAYS[:4], pd.DataFrame([order(code)]), prices, free())
+    assert daily.净资产.iloc[1] == pytest.approx(200000.0)
+    assert daily.净资产.iloc[2] == pytest.approx(200000.0)
+    assert trades.卖出方式.tolist() == ["T+4 收盘"]
+    assert trades.卖出价.tolist() == pytest.approx([5.05])
+    assert trades.复权卖出价.tolist() == pytest.approx([10.10])
+    assert trades.净收益率.tolist() == pytest.approx([0.01])
+
+
+def test_open_above_target_sells_at_open_and_t4_close():
+    # T+2 开盘超过目标价，按开盘价卖出。
+    prices = prices_for(["000001.SZ"], DAYS[:3], open_prices={
+        ("000001.SZ", DAYS[0]): 10.0, ("000001.SZ", DAYS[1]): 10.5},
+        close_prices={("000001.SZ", DAYS[0]): 10.0, ("000001.SZ", DAYS[1]): 10.5})
+    _, trades, _ = lc.simulate_live(
+        DAYS[:3], pd.DataFrame([order("000001.SZ")]), prices, free())
+    assert trades.卖出方式.tolist() == ["T+2 开盘"]
+    assert trades.卖出价.tolist() == pytest.approx([10.5])
+    # 未触及目标，T+4 收盘卖出。
+    prices = prices_for(["000001.SZ"], DAYS[:5], open_prices={
+        ("000001.SZ", DAYS[0]): 10.0, ("000001.SZ", DAYS[4]): 9.5},
+        close_prices={
+            ("000001.SZ", DAYS[0]): 10.0, ("000001.SZ", DAYS[1]): 9.8,
+            ("000001.SZ", DAYS[2]): 9.7, ("000001.SZ", DAYS[3]): 9.6,
+            ("000001.SZ", DAYS[4]): 9.5},
+        highs={
+            ("000001.SZ", DAYS[0]): 10.0, ("000001.SZ", DAYS[1]): 9.9,
+            ("000001.SZ", DAYS[2]): 9.8, ("000001.SZ", DAYS[3]): 9.7,
+            ("000001.SZ", DAYS[4]): 9.6})
+    _, trades, _ = lc.simulate_live(
+        DAYS[:5], pd.DataFrame([order("000001.SZ")]), prices, free())
+    assert trades.卖出日.tolist() == [DAYS[3]]
+    assert trades.卖出方式.tolist() == ["T+4 收盘"]
+    assert trades.卖出价.tolist() == pytest.approx([9.6])
+
+
+def test_limit_down_and_suspension_defer_to_sellable_open():
+    code = "000001.SZ"
+    prices = prices_for([code], DAYS[:6], open_prices={
+        (code, DAYS[0]): 10.0, (code, DAYS[1]): 9.8, (code, DAYS[2]): 9.5,
+        (code, DAYS[3]): 9.1, (code, DAYS[4]): 9.0, (code, DAYS[5]): 9.2},
+        close_prices={
+            (code, DAYS[0]): 10.0, (code, DAYS[1]): 9.8, (code, DAYS[2]): 9.5,
+            (code, DAYS[3]): 9.0, (code, DAYS[4]): 9.0, (code, DAYS[5]): 9.2},
+        highs={
+            (code, DAYS[0]): 10.0, (code, DAYS[1]): 9.9, (code, DAYS[2]): 9.6,
+            (code, DAYS[3]): 9.3, (code, DAYS[4]): 9.1, (code, DAYS[5]): 9.3},
+        down_limits={(code, d): 9.0 for d in DAYS[:6]})
+    _, trades, _ = lc.simulate_live(
+        DAYS[:6], pd.DataFrame([order(code)]), prices, free())
+    assert trades.卖出日.tolist() == [DAYS[5]]
+    assert trades.卖出方式.tolist() == ["顺延2日开盘"]
+    assert trades.卖出价.tolist() == pytest.approx([9.2])
+
+    # 停牌日不可交易，下一可卖日开盘继续尝试卖出。
+    suspended = prices_for([code], DAYS[:5],
+        open_prices={(code, DAYS[0]): 10.0, (code, DAYS[4]): 9.6},
+        close_prices={(code, DAYS[0]): 10.0, (code, DAYS[1]): 9.9,
+                      (code, DAYS[2]): 9.8, (code, DAYS[4]): 9.6},
+        highs={(code, DAYS[0]): 10.0, (code, DAYS[1]): 9.95,
+               (code, DAYS[2]): 9.85, (code, DAYS[4]): 9.7},
+        lows={(code, DAYS[0]): 10.0, (code, DAYS[1]): 9.85,
+              (code, DAYS[2]): 9.75, (code, DAYS[4]): 9.5},
+        suspended={(code, DAYS[1]): True, (code, DAYS[2]): True,
+                   (code, DAYS[3]): True})
+    _, trades, skipped = lc.simulate_live(
+        DAYS[:5], pd.DataFrame([order(code)]), suspended, free())
+    assert trades.卖出日.tolist() == [DAYS[4]]
+    assert trades.卖出方式.tolist() == ["顺延1日开盘"]
+    assert skipped.empty
+
+
+def test_empty_orders_preserves_capital_and_columns():
+    daily, trades, skipped = lc.simulate_live(
+        DAYS[:3], pd.DataFrame(), pd.DataFrame(), Account())
+    assert daily.净资产.eq(200000.0).all()
+    assert trades.empty and "净盈亏" in trades.columns
+    assert skipped.empty and "原因" in skipped.columns
+
+
+def test_write_charts_creates_all_figures(tmp_path):
+    from quant.research.shakeout_compound import yearly_summary
+    from quant.research.shakeout_live_charts import write_charts
+
+    prices = prices_for(["000001.SZ"], DAYS[:4])
+    daily, trades, _ = lc.simulate_live(
+        DAYS[:4], pd.DataFrame([order("000001.SZ")]), prices, free())
+    yearly = yearly_summary(daily, 200000.0)
+    groups = lc.group_summary(trades)
+    paths = write_charts(daily, trades, yearly, groups, tmp_path, 200000.0)
+    assert len(paths) == 7
+    assert all(path.exists() and path.stat().st_size > 0 for path in paths)
+
+
+def test_script_defaults():
+    spec = importlib.util.spec_from_file_location(
+        "live_compound_script",
+        Path(__file__).resolve().parents[1] / "tmp_scripts" / "limitup_shakeout_live_compound.py",
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    args = module.parse_args([])
+    assert args.start == "20180101"
+    assert args.capital == 200000.0
+    assert args.ratio == 0.15
