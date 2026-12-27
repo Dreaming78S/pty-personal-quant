@@ -27,6 +27,8 @@ PAIR_MESSAGE_KEY = "趋势跌停+涨停洗盘"
 LIMIT_UP_SHAKEOUT_STRATEGY = "limit_up_shakeout"
 PAIR_STRATEGIES = ("uptrend_limit_down", LIMIT_UP_SHAKEOUT_STRATEGY)
 LIMIT_UP_SHAKEOUT_MESSAGE_KEY = "涨停洗盘明细"
+LIVE_MESSAGE_KEY = "实盘计划·涨停洗盘"
+LIVE_SELECTOR = "shakeout_live"
 RECOMMEND_MESSAGE_KEY = "今日最终推荐"
 ALERT_MESSAGE_KEY = "量化任务异常"
 RETRY_ATTEMPTS = 3
@@ -45,6 +47,8 @@ class FeishuMessage(NamedTuple):
     template: str = "blue"
     # 告警等特殊卡片需要保留红色，不受“无命中自动转灰”影响
     force_template: bool = False
+    # 每个分区独立排版，分区之间插入飞书原生分隔线。
+    sectioned: bool = False
 
 
 def resolve_strategies(strategy: str) -> list[str]:
@@ -240,7 +244,8 @@ def format_limit_up_shakeout_message(trade_date: str,
 
 def render_text(message: FeishuMessage) -> str:
     """纯文本预览（--dry-run），去掉加粗标记。"""
-    body = "\n".join(line.replace("**", "") for line in message.lines)
+    sep = "\n\n" if message.sectioned else "\n"
+    body = sep.join(line.replace("**", "") for line in message.lines)
     return f"{message.title}\n\n{body}"
 
 
@@ -258,6 +263,13 @@ def feishu_payload(message: FeishuMessage, secret: str | None = None,
             "text": {"tag": "lark_md", "content": "\n".join(message.lines)},
         }],
     }
+    if message.sectioned:
+        elements = []
+        for part in message.lines:
+            if elements:
+                elements.append({"tag": "hr"})
+            elements.append({"tag": "div", "text": {"tag": "lark_md", "content": part}})
+        card["elements"] = elements
     payload: dict = {"msg_type": "interactive", "card": card}
     if secret:
         ts = timestamp or str(int(time.time()))
@@ -345,6 +357,8 @@ def _check_watermark(name: str, target: str) -> None:
 def build_messages(strategy: str = "all", date: str | None = None,
                    include_co: bool = True) -> dict[str, FeishuMessage]:
     """组装各策略消息以及共振卡片（不发送）；命中表未追平时直接报错。"""
+    if strategy == LIVE_SELECTOR:
+        return {LIVE_MESSAGE_KEY: build_live_message(date)}
     names = resolve_strategies(strategy)
     target = loader.resolve_trade_date(date)
     messages: dict[str, FeishuMessage] = {}
@@ -415,6 +429,24 @@ def build_limit_up_shakeout_message(date: str | None = None) -> FeishuMessage:
         f"FROM `{table}` WHERE trade_date=%s ORDER BY `rank`, ts_code",
         (target,))
     return format_limit_up_shakeout_message(target, rows)
+
+
+def build_live_message(date: str | None = None) -> FeishuMessage:
+    """独立实盘计划卡，不依赖推荐闸门或其他策略的命中。"""
+    from quant.engine import shakeout_live
+
+    target = loader.resolve_trade_date(date)
+    _check_watermark(LIMIT_UP_SHAKEOUT_STRATEGY, target)
+    calendar = loader.open_trade_dates()
+    pos = calendar.index(target)
+    if pos == 0:
+        raise ValueError(f"{target} 缺少前一交易日，无法核验量比和前收")
+    rows = shakeout_live.load_rows(target, calendar[pos - 1])
+    parts, active, incomplete = shakeout_live.sections(target, calendar[pos + 1:pos + 5], rows)
+    return FeishuMessage(
+        f"【{LIVE_MESSAGE_KEY}】{_display_date(target)}", tuple(parts), active,
+        "orange" if incomplete else "indigo", force_template=incomplete, sectioned=True,
+    )
 
 
 def format_combined_message(trade_date: str, window_dates: list[str],
@@ -565,14 +597,14 @@ def build_recommend_message(date: str | None = None,
 
 
 def build_default_messages(date: str | None = None) -> dict[str, FeishuMessage]:
-    """默认推送：今日最终推荐 + 趋势跌停/涨停洗盘 + 涨停洗盘明细
-    + 多策略共振四张卡。"""
+    """默认推送原有四张卡片和独立的涨停洗盘实盘计划。"""
     target = loader.resolve_trade_date(date)
     return {
         RECOMMEND_MESSAGE_KEY: build_recommend_message(target),
         PAIR_MESSAGE_KEY: build_pair_message(target),
         LIMIT_UP_SHAKEOUT_MESSAGE_KEY: build_limit_up_shakeout_message(target),
         CO_MESSAGE_KEY: build_co_message(target),
+        LIVE_MESSAGE_KEY: build_live_message(target),
     }
 
 
@@ -598,8 +630,8 @@ def notify_hits(strategy: str | None = None, date: str | None = None,
                 include_co: bool = True) -> dict[str, str]:
     """逐条推送飞书卡片；单条失败不中断，返回 {名称: 状态描述}。
 
-    strategy 为空时推默认四卡（今日最终推荐 + 趋势跌停/涨停洗盘
-    + 涨停洗盘明细 + 多策略共振）；指定策略（或 all）时推各策略卡
+    strategy 为空时推默认五卡，shakeout_live 仅发实盘计划。
+    指定策略（或 all）时推各策略卡
     + 共振卡（旧行为）。
     组装卡片时若读库/网络异常，会自动重试 BUILD_ATTEMPTS 次。
     """

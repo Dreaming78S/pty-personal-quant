@@ -9,7 +9,7 @@
 2. quant hits update 等价：增量写入 hit_<策略>（内部先刷新行情类本地缓存）；
 3. quant limit update 等价：增量写入主板涨停、跌停股与连板梯队表；
 4. 校验行情/派生表水位线是否追平最新交易日，刷新过期的本地 Parquet 缓存，未通过返回非零退出码；
-5. quant notify 等价：默认推送四张卡（今日最终推荐 + 趋势跌停/涨停洗盘 + 涨停洗盘明细 + 多策略共振）；
+5. quant notify 等价，默认推送五张卡，含独立的涨停洗盘实盘计划。
    非交易日自动跳过推送，推送失败返回非零退出码
    （数据已更新完成，可单独运行 uv run quant notify 补推）。
 任一步失败都会尝试推送一张“量化任务异常”告警卡；告警失败只写日志，不掩盖原始错误。
@@ -197,10 +197,12 @@ def main(skip_notify: bool = False) -> int:
     elapsed = time.monotonic() - started
     print()
     if failed:
+        retry = ("uv run quant notify --live" if failed == [notify.LIVE_MESSAGE_KEY]
+                 else "uv run quant notify")
         print(f"推送失败：{'、'.join(failed)}；"
-              f"可运行 uv run quant notify -s <策略> 补推。用时 {elapsed:.1f} 秒。")
+              f"可运行 {retry} 补推。用时 {elapsed:.1f} 秒。")
         _alert("第 5 步 / 5：部分卡片推送失败", "、".join(failed),
-               "其余卡片已发送；可运行 uv run quant notify -s <策略> 补推失败卡片。")
+               f"其余卡片已发送。可运行 {retry} 补推。")
         return 1
     print(f"全部完成：行情、{len(schemas.HIT_TABLES)} 张命中表与 "
           f"{len(schemas.LIMIT_TABLES)} 张涨跌停表均已追平最新交易日 {latest}，"

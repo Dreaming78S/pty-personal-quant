@@ -157,19 +157,24 @@ def limit_update(
 @app.command("notify")
 def notify_cmd(
     strategy: str = typer.Option(None, "--strategy", "-s",
-                                 help="缺省=今日最终推荐+趋势跌停/涨停洗盘+涨停洗盘明细+多策略共振；all=全部策略卡；策略名/逗号组合"),
+                                 help="缺省发五张卡，all 发全部策略卡，可指定策略名或逗号组合"),
+    live: bool = typer.Option(False, "--live", help="只推送涨停洗盘实盘计划卡"),
     date: str = typer.Option(None, "--date", "-d",
                              help="交易日，缺省最新；非交易日自动回退"),
     dry_run: bool = typer.Option(False, "--dry-run", help="只打印消息不发送"),
     co: bool = typer.Option(True, "--co/--no-co",
                             help="是否附带多策略共振卡片（仅 --strategy 有效）"),
 ) -> None:
-    """推送飞书卡片。缺省发四张卡（今日最终推荐 + 趋势跌停/涨停洗盘 + 涨停洗盘明细 + 多策略共振），不再逐策略刷屏。"""
+    """推送飞书卡片。默认包含独立的涨停洗盘实盘计划。"""
     from quant.engine import notify
     from quant.utils.dates import to_yyyymmdd
     from quant.utils.logging import setup_logging
 
     setup_logging()
+    if live:
+        if strategy:
+            raise typer.BadParameter("--live 不能与 --strategy 同时使用")
+        strategy = notify.LIVE_SELECTOR
     target = to_yyyymmdd(date) if date else None
     if dry_run:
         messages = (notify.build_default_messages(target)

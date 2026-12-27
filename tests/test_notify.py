@@ -881,7 +881,7 @@ def test_build_recommend_message_without_picks(monkeypatch):
 
 
 
-def test_build_default_messages_is_recommend_pair_shakeout_plus_co(
+def test_build_default_messages_includes_separate_live_plan(
         monkeypatch):
     monkeypatch.setattr(notify.loader, "resolve_trade_date",
                         lambda date=None: "20260918")
@@ -899,13 +899,16 @@ def test_build_default_messages_is_recommend_pair_shakeout_plus_co(
                         lambda date: pair_message)
     monkeypatch.setattr(notify, "build_limit_up_shakeout_message",
                         lambda date: shakeout_message)
+    live = notify.FeishuMessage("实盘计划", ("无新开仓计划",), False)
+    monkeypatch.setattr(notify, "build_live_message", lambda date: live)
     monkeypatch.setattr(notify, "build_co_message",
                         lambda date: co_message)
 
     messages = notify.build_default_messages("20260918")
 
     assert list(messages) == [
-        "今日最终推荐", "趋势跌停+涨停洗盘", "涨停洗盘明细", "多策略共振"]
+        "今日最终推荐", "趋势跌停+涨停洗盘", "涨停洗盘明细", "多策略共振", "实盘计划·涨停洗盘"]
+    assert messages["实盘计划·涨停洗盘"] is live
     assert messages["今日最终推荐"] is recommend_message
     assert messages["趋势跌停+涨停洗盘"] is pair_message
     assert messages["涨停洗盘明细"] is shakeout_message
