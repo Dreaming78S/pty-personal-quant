@@ -1,6 +1,6 @@
 """计算 limit_up_shakeout 二次筛选样本的现金盈亏。
 
-筛选条件（T 为命中日，闭区间）：
+筛选条件（T 为命中日，未特别说明时为闭区间）：
 1. T 日高开：raw_open(T) / raw_pre_close(T) - 1 ∈ DEFAULT_GAP
 2. T 日收盘涨跌幅：raw_close(T) / raw_pre_close(T) - 1 ∈ DEFAULT_CLOSE_CHG
 3. 近 N 个交易日涨幅（含 T 日）：close(T) / close(T-N) - 1（后复权）满足
@@ -12,12 +12,19 @@
 4. T 日量比：volume(T) / volume(T-1) ∈ DEFAULT_VOLUME_RATIO_RANGE
    （默认见 DEFAULT_VOLUME_RATIO_RANGE，可用 --volume-ratio-range 调整；
    0 表示该侧不设限）。
-5. T+1 买入低开：raw_open(T+1) / raw_close(T) - 1 ∈ DEFAULT_ENTRY_GAP
+5. T 日成交额（亿元）和换手率（百分数）分别由 DEFAULT_AMOUNT_RANGE 和
+   DEFAULT_TURNOVER_RANGE 控制，均为 [下限, 上限)，默认不限，0 表示该侧不限。
+6. T+1 买入低开：raw_open(T+1) / raw_close(T) - 1 ∈ DEFAULT_ENTRY_GAP
    （原始价口径，与软件显示价格一致；DEFAULT_ENTRY_GAP 支持多区间并集）
-6. 信号日最低价相对前一交易日收盘（后复权 low(T) vs close(T-1)）：
+7. 信号日最低价相对前一交易日收盘（后复权 low(T) vs close(T-1)）：
    DEFAULT_LOW_BREAK_MODE 控制，no_break=只选未刺破（默认），
    break=只选刺破，any=不要求；可用 --low-break-mode 调整。
-7. 自定义剔除信号日：DEFAULT_EXCLUDE_SIGNAL_DAYS，在二次筛选之后执行，支持
+8. 信号日炸板要求日线触板且收盘未封，至少一根有成交的固定五分钟线
+   开高低收全为涨停价。no_break=只选未炸板、break=只选炸板、
+   no_touch=只选未触板、any=不要求。可用 --board-break-mode 调整。
+   优先使用 BaoStock，无法判定时用 Hugging Face 一分钟线合成固定五分钟线。
+   --board-cache-only 只读两种本地缓存。
+9. 自定义剔除信号日：DEFAULT_EXCLUDE_SIGNAL_DAYS，在二次筛选之后执行，支持
    - {"some_date": {"20241008"}}：剔除指定交易日；
    - {"daily_single_max_limit": 5}：当日入选信号数 > 5 时，随机保留 5 条买入；
    - "random_seed"：随机种子，默认 42，保证回测可复现。
@@ -54,8 +61,11 @@
     uv run python tmp_scripts/limitup_shakeout_returns.py --sell-n 3 --report  # 最多持有到 T+3
     uv run python tmp_scripts/limitup_shakeout_returns.py --volume-ratio-range 1.5 --report
     uv run python tmp_scripts/limitup_shakeout_returns.py --volume-ratio-range 1.5 5 --report
+    uv run python tmp_scripts/limitup_shakeout_returns.py --amount-range 1 5 --turnover-range 0 15 --report
     uv run python tmp_scripts/limitup_shakeout_returns.py --low-break-mode break --report
     uv run python tmp_scripts/limitup_shakeout_returns.py --low-break-mode any --report
+    uv run python tmp_scripts/limitup_shakeout_returns.py --board-break-mode break --report
+    uv run python tmp_scripts/limitup_shakeout_returns.py --board-break-mode no_break --report
 
 样本来自 hit_limit_up_shakeout（策略名 limit_up_shakeout）。若策略逻辑或参数有调整，先执行：
     uv run quant hits update -s limit_up_shakeout --from-date 2018-01-01
@@ -85,6 +95,7 @@ sys.path.insert(0, str(TMP_DIR))
 os.chdir(ROOT)
 
 from quant.data import db  # noqa: E402
+from quant.research.shakeout_board import board_break_flags  # noqa: E402
 from quant.research.exit_tiers import (  # noqa: E402
     DEFAULT_EXIT_TIERS,
     apply_exit_tier_codes,
@@ -101,8 +112,8 @@ from quant.research.exit_tiers import (  # noqa: E402
 DEFAULT_START = "20180101"
 DEFAULT_END = "latest"
 
-DEFAULT_GAP = (0.00, 0.11)
-DEFAULT_CLOSE_CHG = (0.0, 0.11)
+DEFAULT_GAP = (0.0, 0.11)
+DEFAULT_CLOSE_CHG = (0, 0.11)
 
 # 近 N 日涨幅条件：
 #   "unlimited"     → 不做限制（不要求 T-N 行情）
@@ -111,7 +122,13 @@ DEFAULT_CLOSE_CHG = (0.0, 0.11)
 DEFAULT_N_DAYS_RISE = "unlimited"
 # T 日量比区间：vol(T)/vol(T-1) ∈ [lower, upper]。
 # None 表示该侧不设限；CLI 用 0 表示该侧不设限。
-DEFAULT_VOLUME_RATIO_RANGE: tuple[float | None, float | None] = (1.5, None)
+DEFAULT_VOLUME_RATIO_RANGE: tuple[float | None, float | None] = (1.5, 4)
+
+# 命中日两个区间均含下限、不含上限。None 或 0 表示对应一侧不限。
+# 成交额（亿元）示例 (1, 5) 表示 1 亿 ≤ 成交额 < 5 亿。
+DEFAULT_AMOUNT_RANGE: tuple[float | None, float | None] = (1, 5)
+# 换手率（百分数）示例 (None, 15) 表示换手率 < 15%
+DEFAULT_TURNOVER_RANGE: tuple[float | None, float | None] = (None, 15)
 
 # 自定义剔除信号日（在二次筛选之后执行）：
 # - "some_date": 要剔除的交易日集合，支持 "YYYYMMDD" / "YYYY-MM-DD"；
@@ -124,15 +141,15 @@ DEFAULT_VOLUME_RATIO_RANGE: tuple[float | None, float | None] = (1.5, None)
 #   {"some_date": {"20241008"}, "daily_single_max_limit": 5, "random_seed": 42}
 DEFAULT_EXCLUDE_SIGNAL_DAYS: dict = {
     "some_date": set(),
-    "daily_single_max_limit": 2,
-    "random_seed": 1997,
+    "daily_single_max_limit": 3,
+    "random_seed": 999,
 }
 
 # T+1 买入低开区间，可表示多个闭区间的并集：
 #   ((-0.06, -0.01),)                       → 仅 [-6%, -1%]
 #   ((-0.06, -0.01), (-0.09, -0.08))        → [-6%, -1%] ∪ [-9%, -8%]
 # CLI 也可直接写：--entry-gap -0.06 -0.01 -0.09 -0.08
-DEFAULT_ENTRY_GAP: tuple[tuple[float, float], ...] = ((-0.06, -0.01),)
+DEFAULT_ENTRY_GAP: tuple[tuple[float, float], ...] = ((-0.045, -0.008),)
 
 # T+1 限价买入下探深度 delta（百分点）：0 = 开盘价买入
 DEFAULT_DELTA = 0
@@ -143,6 +160,11 @@ DEFAULT_DELTA = 0
 # - "any":      不要求
 DEFAULT_LOW_BREAK_MODE = "no_break"
 LOW_BREAK_MODES = ("no_break", "break", "any")
+
+# 信号日炸板按有成交的完整五分钟线判断。无法判定不入选 break / no_break。
+# 只排除日线触板用 no_touch，不限用 any。
+DEFAULT_BOARD_BREAK_MODE = "no_touch"
+BOARD_BREAK_MODES = ("break", "no_break", "no_touch", "any")
 
 # 最长持有到 T+N（交易日）：T+1 买入，T+2 起盘中触及止盈目标即卖出，
 # 一直未触发则 T+N 收盘卖出。N=2 等价于原来的 T+2 固定卖出。
@@ -210,11 +232,19 @@ CONTEXT_CN = {
     # T 日盘后（选股时可知）
     "t_close_raw": "命中日收盘价(不复权)",
     "t_circ_mv_yi": "T日收盘后流通市值(亿元)",
+    "t_amount_yi": "命中日成交额(亿元)",
+    "t_turnover_rate": "命中日换手率(%)",
     "amount_ratio_t_prev": "T成交额/T-1成交额",
     "t_open_vs_prev_close_adj": "T日开盘相对T-1收盘(后复权)",
     "t_close_vs_prev_close_adj": "T日收盘相对T-1收盘(后复权)",
     "t_low_vs_prev_close_adj": "T日最低相对T-1收盘(后复权)",
     "t_low_pierce_pct": "刺破百分比",
+    "t_board_touch": "信号日是否触板",
+    "t_high_raw": "信号日最高价(不复权)",
+    "t_up_limit": "信号日涨停价",
+    "t_full_bars": "信号日完整封板5分钟线数",
+    "t_board_status": "信号日炸板核验",
+    "t_board_break": "信号日是否炸板",
     # T+1 开盘（买入时可知）；与 --entry-gap / DEFAULT_ENTRY_GAP 同口径
     "entry_gap_close_raw": "T+1日高开比例(原始价)",
     # T+1 收盘（买入后可知）
@@ -256,12 +286,20 @@ CASH_TRADES_COLUMN_ORDER = [
     # T 日盘后（选股时可知）
     "t_close_raw",
     "t_circ_mv_yi",
+    "t_amount_yi",
+    "t_turnover_rate",
     "volume_ratio",
     "amount_ratio_t_prev",
     "t_open_vs_prev_close_adj",
     "t_close_vs_prev_close_adj",
     "t_low_vs_prev_close_adj",
     "t_low_pierce_pct",
+    "t_board_break",
+    "t_board_touch",
+    "t_full_bars",
+    "t_board_status",
+    "t_high_raw",
+    "t_up_limit",
     # T+1 开盘/买入（T+1 开盘时可知）
     "entry_gap_close_raw",
     "buy_base_raw",
@@ -413,32 +451,13 @@ def fmt_entry_gap_ranges(value) -> str:
     return " ∪ ".join(f"[{lo:.2%}, {hi:.2%}]" for lo, hi in ranges)
 
 
-def normalize_volume_ratio_range(
-    value,
-) -> tuple[float | None, float | None]:
-    """把量比区间规整为 (lower, upper)。
-
-    支持：
-    - None：不过滤 -> (None, None)；
-    - float/int：旧写法 -> (value, None)，值 <= 0 视为不设下限；
-    - (lower, upper) / [lower, upper]：闭区间，None 或 0 表示该侧不设限；
-    - CLI 的 1 个或 2 个数值：[lower] / [lower, upper]。
-    """
+def _normalize_bounds(value, label: str, *, upper_inclusive: bool = False):
+    """单值表示下限，双值表示区间，None 或 0 表示对应一侧不限。"""
     if value is None:
         return (None, None)
-    if isinstance(value, bool):
-        raise ValueError(f"量比区间不能是布尔值：{value!r}")
-    if isinstance(value, (int, float)):
-        lower = float(value)
-        if not np.isfinite(lower):
-            raise ValueError(f"量比下限必须是有限数字：{value!r}")
-        if lower < 0:
-            raise ValueError(f"量比下限不能为负：{value!r}")
-        return (lower if lower > 0 else None, None)
-
-    items = list(value)
+    items = [value] if isinstance(value, (int, float)) else list(value)
     if len(items) not in (1, 2):
-        raise ValueError(f"量比区间需要 1 或 2 个数值：{value!r}")
+        raise ValueError(f"{label}区间需要 1 或 2 个数值：{value!r}")
     if len(items) == 1:
         items = [items[0], None]
 
@@ -447,20 +466,52 @@ def normalize_volume_ratio_range(
         if item is None:
             bounds.append(None)
             continue
+        if isinstance(item, bool):
+            raise ValueError(f"{label}区间不能是布尔值：{value!r}")
         try:
             number = float(item)
         except (TypeError, ValueError) as exc:
-            raise ValueError(f"量比区间边界必须是数字或 None：{value!r}") from exc
+            raise ValueError(f"{label}区间边界必须是数字或 None：{value!r}") from exc
         if not np.isfinite(number):
-            raise ValueError(f"量比区间边界必须是有限数字：{value!r}")
+            raise ValueError(f"{label}区间边界必须是有限数字：{value!r}")
         if number < 0:
-            raise ValueError(f"量比区间边界不能为负：{value!r}")
+            raise ValueError(f"{label}区间边界不能为负：{value!r}")
         bounds.append(number if number > 0 else None)
 
     lower, upper = bounds
-    if lower is not None and upper is not None and upper < lower:
-        raise ValueError(f"量比区间上限不能小于下限：{value!r}")
+    if lower is not None and upper is not None:
+        if upper < lower or (not upper_inclusive and upper == lower):
+            relation = "不能小于" if upper_inclusive else "必须大于"
+            raise ValueError(f"{label}区间上限{relation}下限：{value!r}")
     return (lower, upper)
+
+
+def normalize_volume_ratio_range(value) -> tuple[float | None, float | None]:
+    return _normalize_bounds(value, "量比", upper_inclusive=True)
+
+
+def fmt_signal_range(bounds) -> str:
+    lower, upper = bounds
+    if lower is None and upper is None:
+        return "不限"
+    if lower is None:
+        return f"< {upper:g}"
+    if upper is None:
+        return f"≥ {lower:g}"
+    return f"[{lower:g}, {upper:g})"
+
+
+def signal_in_range(series: pd.Series, bounds) -> pd.Series:
+    """仅启用筛选时排除缺失值，按未取整的数据比较。"""
+    lower, upper = bounds
+    if lower is None and upper is None:
+        return pd.Series(True, index=series.index)
+    mask = np.isfinite(series).fillna(False)
+    if lower is not None:
+        mask &= series.ge(lower)
+    if upper is not None:
+        mask &= series.lt(upper)
+    return mask
 
 
 def fmt_volume_ratio_range(value) -> str:
@@ -513,6 +564,39 @@ def low_break_mask(samples: pd.DataFrame, mode: str) -> pd.Series:
         return samples["passed_low_support"].fillna(False).astype(bool)
     if mode == "break":
         return samples["passed_low_break"].fillna(False).astype(bool)
+    return pd.Series(True, index=samples.index)
+
+
+def normalize_board_break_mode(value) -> str:
+    """规整信号日炸板及触板条件。"""
+    mode = str(value).strip().lower()
+    if mode not in BOARD_BREAK_MODES:
+        raise ValueError(
+            f"信号日炸板条件必须是 {'/'.join(BOARD_BREAK_MODES)} 之一，收到 {value!r}"
+        )
+    return mode
+
+
+def fmt_board_break_mode(value) -> str:
+    """格式化信号日炸板条件，用于报告与终端输出。"""
+    mode = normalize_board_break_mode(value)
+    return {
+        "break": "只选炸板（有成交的完整5分钟线开高低收全为涨停价，日线收盘未封）",
+        "no_break": "只选未炸板（允许触板但无完整5分钟封板线，排除未知）",
+        "no_touch": "只选未触板（日线最高价低于涨停价）",
+        "any": "不要求",
+    }[mode]
+
+
+def board_break_mask(samples: pd.DataFrame, mode: str) -> pd.Series:
+    """按信号日炸板条件生成布尔 mask；无法判定视为不满足。"""
+    mode = normalize_board_break_mode(mode)
+    if mode == "break":
+        return samples["passed_board_break"].fillna(False).astype(bool)
+    if mode == "no_break":
+        return samples["passed_board_intact"].fillna(False).astype(bool)
+    if mode == "no_touch":
+        return samples["t_board_touch"].eq(False).fillna(False).astype(bool)
     return pd.Series(True, index=samples.index)
 
 
@@ -624,7 +708,7 @@ def apply_signal_day_exclusions_to_samples(
 
     只统计 samples["included"] 为 True 的样本：这些样本已经通过
     DEFAULT_GAP / CLOSE_CHG / N_DAYS_RISE / 量比区间 / ENTRY_GAP /
-    DELTA / low_break_mode 等全部筛选。
+    DELTA / low_break_mode / board_break_mode 等全部筛选。
     """
     cfg = normalize_signal_day_exclusions(rules)
     if samples.empty:
@@ -724,7 +808,10 @@ def apply_signal_day_exclusions_to_samples(
 
 
 def parse_args(
-    argv: list[str] | None = None, description: str | None = None
+    argv: list[str] | None = None,
+    description: str | None = None,
+    *,
+    compound: bool = False,
 ) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=description
@@ -780,6 +867,25 @@ def parse_args(
             f"默认 {fmt_volume_ratio_range(DEFAULT_VOLUME_RATIO_RANGE)}。"
         ),
     )
+    for flag, label, default in (
+        ("--amount-range", "命中日成交额（亿元）", DEFAULT_AMOUNT_RANGE),
+        (
+            "--turnover-range",
+            "命中日换手率（百分数，15 表示百分之十五）",
+            DEFAULT_TURNOVER_RANGE,
+        ),
+    ):
+        parser.add_argument(
+            flag,
+            nargs="+",
+            type=float,
+            default=default,
+            metavar="值",
+            help=(
+                f"{label}范围 [下限, 上限)，可只给下限，0 表示该侧不限。"
+                f"默认 {fmt_signal_range(_normalize_bounds(default, label))}。"
+            ),
+        )
     parser.add_argument(
         "--entry-gap",
         nargs="+",
@@ -818,6 +924,21 @@ def parse_args(
         ),
     )
     parser.add_argument(
+        "--board-break-mode",
+        choices=BOARD_BREAK_MODES,
+        default=DEFAULT_BOARD_BREAK_MODE,
+        help=(
+            "break=有成交的完整5分钟线开高低收均为涨停价且日线收盘未封，"
+            "no_break=未炸板（含短暂触板），no_touch=未触板，any=不限。"
+            f"默认 {DEFAULT_BOARD_BREAK_MODE}"
+        ),
+    )
+    parser.add_argument(
+        "--board-cache-only",
+        action="store_true",
+        help="只读 BaoStock 五分钟和 Hugging Face 一分钟缓存，不联网补取。未知不入选 break 或 no_break。",
+    )
+    parser.add_argument(
         "--exit-tiers",
         default=None,
         help=(
@@ -832,18 +953,35 @@ def parse_args(
         default=None,
         help="固定止盈阈值（退化为单段分档），与 --exit-tiers 互斥；缺省用动态分档",
     )
-    parser.add_argument(
-        "--position",
-        type=float,
-        default=DEFAULT_POSITION,
-        help=f"每个样本投入资金上限（现金口径），默认 {DEFAULT_POSITION:,.0f}",
-    )
-    parser.add_argument(
-        "--lot-mode",
-        choices=("nearest", "floor"),
-        default=DEFAULT_LOT_MODE,
-        help="手数取整：nearest=最接近预算，floor=不超过预算",
-    )
+    if compound:
+        from quant.research.shakeout_compound import DEFAULT_CAPITAL, DEFAULT_RATIO
+
+        parser.add_argument(
+            "--capital",
+            type=float,
+            default=DEFAULT_CAPITAL,
+            help=f"初始资金（元），默认 {DEFAULT_CAPITAL:,.0f}",
+        )
+        parser.add_argument(
+            "--ratio",
+            "--position-ratio",
+            type=float,
+            default=DEFAULT_RATIO,
+            help=f"每笔占前日收盘净资产的比例（含买入费），默认 {DEFAULT_RATIO}",
+        )
+    else:
+        parser.add_argument(
+            "--position",
+            type=float,
+            default=DEFAULT_POSITION,
+            help=f"每个样本投入资金上限（现金口径），默认 {DEFAULT_POSITION:,.0f}",
+        )
+        parser.add_argument(
+            "--lot-mode",
+            choices=("nearest", "floor"),
+            default=DEFAULT_LOT_MODE,
+            help="手数取整：nearest=最接近预算，floor=不超过预算",
+        )
     parser.add_argument(
         "--sell-n",
         "--hold-days",
@@ -893,14 +1031,12 @@ def parse_args(
         default=DEFAULT_SLIPPAGE,
         help=f"单边滑点，默认 {DEFAULT_SLIPPAGE}",
     )
+    default_report = compound or DEFAULT_GENERATE_REPORT
     parser.add_argument(
         "--report",
         dest="generate_report",
         action="store_true",
-        help=(
-            "生成 report.md / CSV"
-            f"（默认{'生成' if DEFAULT_GENERATE_REPORT else '不生成'}）"
-        ),
+        help=(f"生成 report.md / CSV（默认{'生成' if default_report else '不生成'}）"),
     )
     parser.add_argument(
         "--no-report",
@@ -908,7 +1044,7 @@ def parse_args(
         action="store_false",
         help="只打印控制台，不写报告文件",
     )
-    parser.set_defaults(generate_report=DEFAULT_GENERATE_REPORT)
+    parser.set_defaults(generate_report=default_report)
     parser.add_argument(
         "--output-dir", default="outputs", help="报告输出根目录，默认 outputs"
     )
@@ -921,6 +1057,8 @@ def parse_args(
     )
     try:
         args.volume_ratio_range = normalize_volume_ratio_range(raw_volume_ratio_range)
+        args.amount_range = _normalize_bounds(args.amount_range, "命中日成交额")
+        args.turnover_range = _normalize_bounds(args.turnover_range, "命中日换手率")
     except ValueError as exc:
         parser.error(str(exc))
     try:
@@ -1166,7 +1304,7 @@ def load_prices(codes: list[str], min_date: str, max_date: str) -> pd.DataFrame:
                 f"""
                 SELECT d.ts_code, d.trade_date, d.open, d.high, d.low, d.close,
                        d.pre_close, d.vol, d.amount, a.adj_factor, l.down_limit,
-                       b.circ_mv
+                       l.up_limit, b.circ_mv, b.turnover_rate
                 FROM daily d
                 LEFT JOIN adj_factor a
                   ON a.ts_code = d.ts_code AND a.trade_date = d.trade_date
@@ -1211,7 +1349,7 @@ def load_prices_by_keys(keys, chunk_size: int = PRICE_KEY_CHUNK) -> pd.DataFrame
                 f"""
                 SELECT d.ts_code, d.trade_date, d.open, d.high, d.low, d.close,
                        d.pre_close, d.vol, d.amount, a.adj_factor, l.down_limit,
-                       b.circ_mv
+                       l.up_limit, b.circ_mv, b.turnover_rate
                 FROM daily d
                 LEFT JOIN adj_factor a
                   ON a.ts_code = d.ts_code AND a.trade_date = d.trade_date
@@ -1231,6 +1369,10 @@ def load_prices_by_keys(keys, chunk_size: int = PRICE_KEY_CHUNK) -> pd.DataFrame
 def _finalize_prices(prices: pd.DataFrame) -> pd.DataFrame:
     if prices.empty:
         return prices
+    if "turnover_rate" in prices:
+        prices["turnover_rate"] = pd.to_numeric(
+            prices["turnover_rate"], errors="coerce"
+        )
     for col in (
         "open",
         "high",
@@ -1241,6 +1383,7 @@ def _finalize_prices(prices: pd.DataFrame) -> pd.DataFrame:
         "amount",
         "adj_factor",
         "down_limit",
+        "up_limit",
         "circ_mv",
     ):
         prices[col] = pd.to_numeric(prices[col], errors="coerce")
@@ -1315,9 +1458,14 @@ def build_samples(
     entry_gap_ranges: tuple[tuple[float, float], ...] | tuple[float, float],
     delta_pct: float = 0.0,
     low_break_mode: str = "any",
+    board_break_mode: str = "any",
     compute_reasons: bool = True,
     sell_n: int = DEFAULT_SELL_N,
     volume_ratio_range: tuple[float | None, float | None] | None = None,
+    amount_range: tuple[float | None, float | None] | None = None,
+    turnover_range: tuple[float | None, float | None] | None = None,
+    board_cache_only: bool = False,
+    board_report: bool = False,
 ) -> pd.DataFrame:
     """构建筛选样本框架（理论口径与现金口径共用）。
 
@@ -1335,17 +1483,27 @@ def build_samples(
     low_break_mode 为信号日最低价（后复权）相对前一日收盘的条件：
     "no_break" 只选未刺破、"break" 只选刺破、"any" 不要求。
 
+    board_break_mode 控制是否按固定五分钟线判定炸板，no_touch 沿用日线未触板。
+    any 不筛选，仅在导出逐笔报告时补取分钟线。
+
     sell_n 为最长持有到 T+N（默认 2）：T+2 起逐日检查，开盘高于目标价按开盘价
     卖出、盘中最高价触及目标价按目标价卖出；一直未触发则 T+N 收盘卖出。
 
     volume_ratio_range 为 T 日量比闭区间 (lower, upper)：vol(T)/vol(T-1) 在区间内才纳入；
     None 或 (None, None) 表示不启用。
+    amount_range（亿元）和 turnover_range（百分数）均为 T 日左闭右开区间。
 
     compute_reasons=False 时跳过逐行排除原因（网格搜索用不到，可省数秒）。
     """
     entry_gap_ranges = normalize_entry_gap_ranges(entry_gap_ranges)
     rise_cfg = normalize_n_days_rise(n_days_rise)
     low_break_mode = normalize_low_break_mode(low_break_mode)
+    board_break_mode = normalize_board_break_mode(board_break_mode)
+    amount_range = _normalize_bounds(amount_range, "命中日成交额")
+    turnover_range = _normalize_bounds(turnover_range, "命中日换手率")
+    # 兼容直接传入旧版行情帧的研究脚本。
+    if "turnover_rate" not in prices:
+        prices = prices.assign(turnover_rate=np.nan)
     samples = _merge_role(
         hits,
         prices,
@@ -1354,9 +1512,12 @@ def build_samples(
             "open": "t_open_raw",
             "close": "t_close_raw",
             "low": "t_low_raw",
+            "high": "t_high_raw",
+            "up_limit": "t_up_limit",
             "pre_close": "t_pre_close_raw",
             "vol": "t_vol",
             "amount": "t_amount",
+            "turnover_rate": "t_turnover_rate",
             "circ_mv": "t_circ_mv",
             "adj_open": "t_adj_open",
             "adj_low": "t_adj_low",
@@ -1479,6 +1640,7 @@ def build_samples(
         samples["t_adj_low"] - samples["prev_adj_close"]
     ) / samples["prev_adj_close"]
     samples["volume_ratio"] = samples["t_vol"] / samples["prev_vol"]
+    samples["t_amount_yi"] = samples["t_amount"] / 100000.0  # 千元转亿元
     samples["amount_ratio_t_prev"] = samples["t_amount"] / samples["prev_amount"]
     samples["amount_ratio_t1_t"] = samples["t1_amount"] / samples["t_amount"]
 
@@ -1724,6 +1886,10 @@ def build_samples(
     samples["passed_volume_ratio"] = volume_ratio_in_range(
         samples["volume_ratio"], volume_ratio_range
     )
+    samples["passed_amount"] = signal_in_range(samples["t_amount_yi"], amount_range)
+    samples["passed_turnover"] = signal_in_range(
+        samples["t_turnover_rate"], turnover_range
+    )
     # 信号日最低价（后复权）相对前一交易日收盘价（后复权）：
     # passed_low_support = 未刺破，passed_low_break = 刺破。
     samples["passed_low_support"] = samples["t_adj_low"].ge(samples["prev_adj_close"])
@@ -1734,8 +1900,38 @@ def build_samples(
         & samples["passed_rise"]
         & samples["passed_entry_gap"]
         & samples["passed_volume_ratio"]
+        & samples["passed_amount"]
+        & samples["passed_turnover"]
     )
     included_mask &= low_break_mask(samples, low_break_mode)
+    # 先做其余筛选，避免为所有命中下载分钟线。此时尚未剔除无法平仓样本。
+    check_bars = board_break_mode in ("break", "no_break") or (
+        board_break_mode == "any" and board_report
+    )
+    flags = board_break_flags(
+        samples,
+        eligible=included_mask if check_bars else False,
+        cache_only=board_cache_only,
+        hf_fallback=True,
+    )
+    samples = samples.join(flags)
+    samples["board_check_required"] = included_mask & check_bars
+    if check_bars:
+        rescued = flags.t_board_status.str.startswith("Hugging Face · ")
+        if rescued.any():
+            broken = int(flags.loc[rescued, "passed_board_break"].sum())
+            print(
+                f"Hugging Face 补判 {rescued.sum()} 条（炸板 {broken}，未炸板 {rescued.sum() - broken}）"
+            )
+        unknown = included_mask & ~(
+            flags.passed_board_break | flags.passed_board_intact
+        )
+        if unknown.any():
+            counts = flags.loc[unknown, "t_board_status"].value_counts().to_dict()
+            print(f"炸板无法判定 {unknown.sum()} 条（仅 any 保留） {counts}")
+    included_mask &= board_break_mask(samples, board_break_mode)
+    # 账户回测先按开盘可知信息分配名额，不能以未来是否卖出决定入选。
+    samples["entry_eligible"] = included_mask
     samples["included"] = (
         included_mask & samples["return_adj"].notna() & samples["buy_filled"]
     )
@@ -1782,7 +1978,7 @@ def build_samples(
     if compute_reasons:
         samples["exclusion_reason"] = samples.apply(
             lambda row: _exclusion_reason(
-                row, rise_cfg, low_break_mode, volume_ratio_range
+                row, rise_cfg, low_break_mode, board_break_mode, volume_ratio_range
             ),
             axis=1,
         )
@@ -1795,6 +1991,7 @@ def _exclusion_reason(
     row: pd.Series,
     rise_cfg,
     low_break_mode: str = "any",
+    board_break_mode: str = "any",
     volume_ratio_range: tuple[float | None, float | None] | None = None,
 ) -> str:
     if bool(row["included"]):
@@ -1821,6 +2018,14 @@ def _exclusion_reason(
                 reasons.append(f"T日量比高于 {vol_upper:g}")
             else:
                 reasons.append("T日量比不在区间")
+    for flag, column, name in (
+        ("passed_amount", "t_amount_yi", "成交额"),
+        ("passed_turnover", "t_turnover_rate", "换手率"),
+    ):
+        if not row[flag]:
+            reasons.append(
+                f"缺少T日{name}" if pd.isna(row[column]) else f"T日{name}不在区间"
+            )
     if low_break_mode != "any":
         passed = (
             row["passed_low_support"]
@@ -1834,6 +2039,18 @@ def _exclusion_reason(
                 reasons.append("T日最低价低于前一交易日收盘价")
             else:
                 reasons.append("T日最低价未低于前一交易日收盘价")
+    if board_break_mode == "no_touch":
+        if pd.isna(row["t_board_touch"]):
+            reasons.append("缺少T日最高价或涨停价，无法判断是否触板")
+        elif row["t_board_touch"]:
+            reasons.append("T日最高价触及涨停价")
+    elif board_break_mode != "any":
+        if not row["passed_board_break"] and not row["passed_board_intact"]:
+            reasons.append(f"无法判断是否炸板（{row['t_board_status']}）")
+        elif board_break_mode == "break" and not row["passed_board_break"]:
+            reasons.append("T日未炸板")
+        elif board_break_mode == "no_break" and row["passed_board_break"]:
+            reasons.append("T日有完整5分钟封板线且收盘未封（炸板）")
     if rise_cfg is not None:
         rise_days = rise_cfg[0]
         if pd.isna(row["rise_ref_date"]):
@@ -2659,6 +2876,14 @@ def build_export_context(included: pd.DataFrame) -> pd.DataFrame:
     ]
     pierce_pct = pierce_pct.where(pierced, 0.0)
     pierce_pct = pierce_pct.where(valid_low, np.nan).replace([np.inf, -np.inf], np.nan)
+    # 空值表示无法判定，不能写成 False 混入未炸板组。
+    board_break = pd.Series(pd.NA, index=included.index, dtype="boolean")
+    if "passed_board_break" in included:
+        board_break = included["passed_board_break"].astype("boolean")
+        if "passed_board_intact" in included:
+            board_break = board_break.where(
+                board_break | included["passed_board_intact"]
+            )
     context = pd.DataFrame(
         {
             "hit_date": included["hit_date"].astype(str),
@@ -2666,8 +2891,16 @@ def build_export_context(included: pd.DataFrame) -> pd.DataFrame:
             "industry": industry.to_numpy(),
             "t_close_raw": included["t_close_raw"].to_numpy(),
             "t_circ_mv_yi": (included["t_circ_mv"] / 10000.0).round(2).to_numpy(),
+            "t_amount_yi": included.get("t_amount_yi", np.nan),
+            "t_turnover_rate": included.get("t_turnover_rate", np.nan),
             "volume_ratio": included["volume_ratio"].round(4).to_numpy(),
             "amount_ratio_t_prev": included["amount_ratio_t_prev"].round(4).to_numpy(),
+            "t_board_break": board_break.array,
+            "t_board_touch": included.get("t_board_touch", pd.NA),
+            "t_full_bars": included.get("t_full_bars", pd.NA),
+            "t_board_status": included.get("t_board_status", "未核验"),
+            "t_high_raw": included.get("t_high_raw", np.nan),
+            "t_up_limit": included.get("t_up_limit", np.nan),
             # T+1 开盘相对 T 日收盘的原始价高开比例：
             # (open_raw(T+1) - close_raw(T)) / close_raw(T)
             "entry_gap_close_raw": included["entry_gap_close_raw"].to_numpy(),
@@ -2896,12 +3129,15 @@ def build_cash_report(
         f"- T 日收盘涨跌幅区间：`{fmt_range(args.close_chg)}`",
         f"- T 日量比区间：`{fmt_volume_ratio_range(args.volume_ratio_range)}`"
         "（T 成交量/T-1 成交量）",
+        f"- 命中日成交额（亿元）：`{fmt_signal_range(args.amount_range)}`",
+        f"- 命中日换手率（%）：`{fmt_signal_range(args.turnover_range)}`",
         f"- 涨幅条件：{fmt_n_days_rise(args.n_days_rise)}",
         f"- T+1 买入低开区间（原始价，相对 T 日收盘）：`{fmt_entry_gap_ranges(args.entry_gap)}`",
         f"- 买入 delta：`{args.delta:g}%`（0 = 开盘价买入）",
         f"- 持有窗口：`T+2 ~ T+{args.sell_n}`（T+1 买入；盘中触及目标价即卖出，"
         f"一直未触发则 T+{args.sell_n} 收盘卖出）",
         f"- 信号日最低价条件：{fmt_low_break_mode(args.low_break_mode)}",
+        f"- 信号日炸板条件：{fmt_board_break_mode(args.board_break_mode)}",
         f"- 样本数：{len(trades)}",
         f"- 每笔预算：`{args.position:,.0f}` 元",
         f"- 手数模式：`{args.lot_mode}`（100 股/手）",
@@ -3123,6 +3359,8 @@ def main(
         "  T日量比（T成交量/T-1成交量）："
         f"{fmt_volume_ratio_range(args.volume_ratio_range)}"
     )
+    print(f"  命中日成交额（亿元）：{fmt_signal_range(args.amount_range)}")
+    print(f"  命中日换手率（%）：{fmt_signal_range(args.turnover_range)}")
     print(
         "  信号日规则（二次筛选后）："
         f"{fmt_signal_day_exclusions(DEFAULT_EXCLUDE_SIGNAL_DAYS)}"
@@ -3133,6 +3371,7 @@ def main(
         f"{fmt_entry_gap_ranges(args.entry_gap)}（闭区间）"
     )
     print(f"  信号日最低价条件：{fmt_low_break_mode(args.low_break_mode)}")
+    print(f"  信号日炸板条件：{fmt_board_break_mode(args.board_break_mode)}")
     if args.delta > 0:
         print(
             f"  买入规则：T+1 限价单，基准价 = (1 + a - {args.delta:g}%) × close(T)"
@@ -3181,8 +3420,13 @@ def main(
         args.entry_gap,
         delta_pct=args.delta,
         low_break_mode=args.low_break_mode,
+        board_break_mode=args.board_break_mode,
+        board_cache_only=args.board_cache_only,
+        board_report=args.generate_report,
         sell_n=args.sell_n,
         volume_ratio_range=args.volume_ratio_range,
+        amount_range=args.amount_range,
+        turnover_range=args.turnover_range,
     )
     try:
         samples, exclusion_stats = apply_signal_day_exclusions_to_samples(
@@ -3217,8 +3461,11 @@ def main(
         & samples["passed_rise"]
         & samples["passed_entry_gap"]
         & samples["passed_volume_ratio"]
+        & samples["passed_amount"]
+        & samples["passed_turnover"]
     )
     filters_mask &= low_break_mask(samples, args.low_break_mode)
+    filters_mask &= board_break_mask(samples, args.board_break_mode)
     filters_mask &= ~samples["dropped_by_signal_day_rule"]
     not_filled_n = int((filters_mask & ~samples["buy_filled"]).sum())
 
@@ -3281,6 +3528,8 @@ def main(
             "gap_range": list(args.gap),
             "close_chg_range": list(args.close_chg),
             "volume_ratio_range": list(args.volume_ratio_range),
+            "amount_range": list(args.amount_range),
+            "turnover_range": list(args.turnover_range),
             "exclude_signal_days": (
                 {
                     "rules": {
@@ -3319,6 +3568,14 @@ def main(
             "entry_gap_union": fmt_entry_gap_ranges(args.entry_gap),
             "delta": args.delta,
             "low_break_mode": args.low_break_mode,
+            "board_break_mode": args.board_break_mode,
+            "board_cache_only": args.board_cache_only,
+            "board_break_definition": "fixed_5m_v1",
+            "board_check_counts": samples.loc[
+                samples["board_check_required"], "t_board_status"
+            ]
+            .value_counts()
+            .to_dict(),
             "exit_tiers": tiers_to_jsonable(exit_tiers),
             "exit_tiers_source": tiers_source,
             "hit_samples": len(samples),
@@ -3365,6 +3622,11 @@ def main(
             hit_table=hit_table,
             exclusion_stats=exclusion_stats,
         )
+        if meta["board_check_counts"]:
+            report += "\n\n## 信号日炸板核验（其他条件通过后，按日限额前）\n\n"
+            report += "\n".join(
+                f"- {k} {v} 条" for k, v in meta["board_check_counts"].items()
+            )
         (run_dir / "report.md").write_text(report, encoding="utf-8")
 
     print("")
