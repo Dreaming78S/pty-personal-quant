@@ -63,6 +63,7 @@ def write_charts(
     groups: pd.DataFrame,
     out_dir,
     initial_capital: float | None = None,
+    big_loss_threshold: float = -0.05,
 ) -> list[Path]:
     """生成回测图表到 ``out_dir/figures``，返回生成的文件路径。"""
     if daily is None or daily.empty:
@@ -219,8 +220,9 @@ def write_charts(
             ax.axvline(0, color="#263238", linestyle="--", linewidth=1, label="盈亏平衡 0%")
             ax.axvline(4.1, color="#2E8B57", linestyle="--", linewidth=1.1,
                        label="止盈目标 +4.1%")
-            ax.axvline(-10, color="#C0392B", linestyle="--", linewidth=1.1,
-                       label="大亏阈值 -10%")
+            threshold_pct = float(big_loss_threshold) * 100.0
+            ax.axvline(threshold_pct, color="#C0392B", linestyle="--", linewidth=1.1,
+                       label=f"大亏阈值 {threshold_pct:g}%")
             mean = float(np.mean(rets))
             ax.axvline(mean, color="#D68910", linestyle="-", linewidth=1.2,
                        label=f"均值 {mean:+.2f}%")

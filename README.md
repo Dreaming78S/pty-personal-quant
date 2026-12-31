@@ -227,6 +227,8 @@ uv run python tmp_scripts/rebuild_data.py --skip-truncate    # 中断后不清�
 现金和复利脚本共用以下选项。每次运行按一套筛选条件处理，不自动合并 A、B 组。
 当前实盘 A/B 两组共享资金、每笔 15%、默认 2018 年起 20 万初始资金的复利回测用
 `tmp_scripts/limitup_shakeout_live_compound.py`（默认只读本地五分钟缓存，缺失按无法判定放弃；加 `--fetch-board` 才联网补取）。
+实盘卡和复利回测的 A 组均要求信号日自由流通换手率（`daily_basic.turnover_rate_f`）严格小于 23%，普通换手率不参与筛选。若该字段缺失且无法确定 A 组资格，暂不参与。B 组不限制换手率。
+复利回测报告会按年、季度、月（按买入日归属）汇总已平仓交易的胜率与大亏情况，大亏默认指单笔净收益率不高于 -5%，可用 `--big-loss` 调整阈值（如 `--big-loss -0.10` 表示 -10%）。
 
 | `--board-break-mode` | 信号日条件 |
 |---|---|

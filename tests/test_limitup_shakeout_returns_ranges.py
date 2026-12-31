@@ -37,8 +37,8 @@ def test_signal_filters_and_report(monkeypatch, tmp_path):
     monkeypatch.setattr(cash, "DEFAULT_TURNOVER_RANGE", (None, None))
     monkeypatch.setattr(cash, "DEFAULT_EXCLUDE_SIGNAL_DAYS", {"daily_single_max_limit": 0})
     dates = pd.bdate_range("2026-11-02", periods=7).strftime("%Y%m%d").tolist()
-    inputs = [(100000, "14.999"), (500000, "10"), (200000, "15"),
-              (None, "8"), (120000, None), (99999, "1")]
+    inputs = [(100000, "22.9999"), (500000, "10"), (200000, "23"),
+              (None, "8"), (120000, None), (99999, "1"), (200000, "-1")]
     codes = [f"{i:06d}.SZ" for i in range(1, len(inputs) + 1)]
     hits = pd.DataFrame(dict(ts_code=codes, trade_date=dates[2], name="样本", industry="测试"))
     rows = []
@@ -48,7 +48,8 @@ def test_signal_filters_and_report(monkeypatch, tmp_path):
             rows.append(dict(
                 ts_code=code, trade_date=day, open=10.3 if signal else 10.,
                 high=10.5, low=10., close=10.2 if signal else 10., pre_close=10.,
-                amount=amount if signal else 900000, turnover_rate=turnover if signal else "50",
+                amount=amount if signal else 900000, turnover_rate="18" if code == codes[0] else "8",
+                turnover_rate_f=turnover if signal else "50",
                 vol=200 if signal else 100, adj_factor=1., down_limit=9., up_limit=11., circ_mv=1e5,
             ))
 
@@ -57,7 +58,7 @@ def test_signal_filters_and_report(monkeypatch, tmp_path):
             return hits
         if "FROM trade_cal" in sql:
             return pd.DataFrame({"cal_date": dates})
-        assert "b.turnover_rate" in sql
+        assert "b.turnover_rate_f" in sql
         return pd.DataFrame(rows)
 
     monkeypatch.setattr(cash.db, "read_df", read_df)
@@ -69,15 +70,17 @@ def test_signal_filters_and_report(monkeypatch, tmp_path):
     ]
     cash.main(args, output_prefix="baseline")
     baseline = next(tmp_path.glob("baseline_*/cash_trades.csv"))
-    assert len(pd.read_csv(baseline)) == 6
-    cash.main([*args, "--amount-range", "1", "5", "--turnover-range", "0", "15"])
+    assert len(pd.read_csv(baseline)) == len(inputs)
+    cash.main([*args, "--amount-range", "1", "5", "--turnover-range", "0", "23"])
     folder = next(tmp_path.glob("limitup_shakeout_returns_*"))
     trades = pd.read_csv(folder / "cash_trades.csv")
     assert trades["股票代码"].tolist() == [codes[0]]
     assert trades["命中日成交额(亿元)"].tolist() == [1.]
-    assert trades["命中日换手率(%)"].tolist() == [14.999]
+    assert trades["命中日换手率(%)"].tolist() == [18.]
+    assert trades["命中日自由流通换手率(%)"].tolist() == [22.9999]
     meta = json.loads((folder / "run_meta.json").read_text(encoding="utf-8"))
     assert meta["amount_range"] == [1., 5.]
-    assert meta["turnover_range"] == [None, 15.]
+    assert meta["turnover_range"] == [None, 23.]
+    assert meta["turnover_field"] == "daily_basic.turnover_rate_f"
     report = (folder / "report.md").read_text(encoding="utf-8")
-    assert "[1, 5)" in report and "< 15" in report
+    assert "[1, 5)" in report and "命中日自由流通换手率（%）：`< 23`" in report

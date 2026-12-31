@@ -34,7 +34,7 @@ def stock(i, **changes):
         hit_date=DATE, buy_date="20261228", ts_code=f"{i:06d}.SZ", name=f"股票{i}",
         t_open_raw=10.5, t_high_raw=10.6, t_low_raw=10.0, t_close_raw=10.2,
         t_up_limit=11.0, volume=150.0, prev_volume=100.0, amount=100000.0,
-        turnover_rate=14.9, factor=1.0, prev_close=10.0, prev_factor=1.0,
+        turnover_rate=14.9, turnover_rate_f=19.5, factor=1.0, prev_close=10.0, prev_factor=1.0,
         t1_open_raw=10.10, t1_up_limit=11.0,
     ), **changes)
 
@@ -48,6 +48,27 @@ def test_classify_matches_live_card(monkeypatch):
     assert actual.group.tolist() == expected.group.tolist()
     assert actual.group.value_counts().to_dict() == {"A": 3, "超额": 3, "B": 5}
     assert actual[actual.group == "B"].ts_code.tolist() == rows.ts_code[6:].tolist()
+
+
+def test_free_turnover_replaces_ordinary_rate_and_preserves_b_eligibility():
+    rows = pd.DataFrame([
+        stock(1, turnover_rate=18, turnover_rate_f="22.9999"),
+        stock(2, turnover_rate=5, turnover_rate_f=23),
+        stock(3, turnover_rate_f=23.01, t_low_raw=9),
+        stock(4, turnover_rate_f=None),
+        stock(5, turnover_rate_f=None, amount=500000),
+        stock(6, turnover_rate_f=-1),
+        stock(7, turnover_rate=None, turnover_rate_f=20),
+    ])
+    expected = ["A", "B", "排除", "待核验", "B", "待核验", "A"]
+    assert live.classify(rows, DATE).group.tolist() == expected
+    assert lc.classify_rows(rows, DATE).group.tolist() == expected
+    orders, stats = lc.prepare_live_orders(rows)
+    assert stats["pending"] == 2
+    assert orders.set_index("ts_code").group.to_dict() == {
+        "000001.SZ": "A", "000002.SZ": "B", "000005.SZ": "B", "000007.SZ": "A",
+    }
+    assert orders.set_index("ts_code").loc["000001.SZ", "turnover_rate_f"] == 22.9999
 
 
 def test_b_gap_inclusive_and_capped_by_seed():
@@ -73,7 +94,10 @@ def test_order_limits_for_a_and_b_rounding():
         pd.DataFrame([a, b1, b2]), flags_fn=no_break_flags, cache_only=True)
     by_code = orders.set_index("ts_code")
     assert by_code.loc["000001.SZ", "group"] == "A"
-    assert by_code.loc["000001.SZ", "buy_limit_raw"] == pytest.approx(11.0)
+    assert by_code.loc["000001.SZ", "buy_limit_raw"] == pytest.approx(10.30)
+    assert lc.a_limit_price(13.29) == 13.42
+    assert lc.a_limit_price(13.29, 13.40) == 13.40
+    assert pd.isna(lc.a_limit_price(13.29, float("nan")))
     assert by_code.loc["000002.SZ", "buy_limit_raw"] == pytest.approx(13.35)
     assert by_code.loc["000003.SZ", "buy_limit_raw"] == pytest.approx(13.42)
     assert lc.b_limit_price(13.29, 13.35) == pytest.approx(13.35)
@@ -135,6 +159,26 @@ def test_a_uses_cash_before_b_even_if_b_sorts_first():
     assert trades.股数.tolist() == [2700, 600]
     assert daily.现金.iloc[0] == pytest.approx(1000.0)
     assert skipped.empty
+
+
+def test_a_overnight_limit_uses_signal_close_and_does_not_wait_for_pullback():
+    rows = pd.DataFrame([
+        stock(1, buy_date=DAYS[0], t1_open_raw=10.30),
+        stock(2, buy_date=DAYS[0], t1_open_raw=10.31),
+    ])
+    orders, stats = lc.prepare_live_orders(rows, flags_fn=no_break_flags)
+    assert stats["a_selected"] == 2 and stats["b_selected"] == 0
+    assert orders.buy_limit_raw.tolist() == [10.30, 10.30]
+    prices = prices_for(orders.ts_code, DAYS[:1],
+                        open_prices={(v.ts_code, DAYS[0]): v.t1_open_raw
+                                     for v in rows.itertuples()},
+                        lows={("000002.SZ", DAYS[0]): 10.20})
+    _, trades, skipped = lc.simulate_live(
+        DAYS[:1], orders, prices, free(slippage=0.001))
+    assert trades.成交价.tolist() == [10.30]
+    assert trades["T日自由流通换手率"].tolist() == [19.5]
+    assert trades["T日换手率"].tolist() == [14.9]
+    assert skipped.原因.tolist() == ["开盘价高于委托限价"]
 
 
 def test_open_at_limit_is_allowed_for_a():
@@ -313,6 +357,66 @@ def test_write_charts_creates_all_figures(tmp_path):
     assert all(path.exists() and path.stat().st_size > 0 for path in paths)
 
 
+def test_period_summary_win_rate_and_big_loss():
+    trades = pd.DataFrame([
+        {"买入日": "20240102", "卖出日": "20240105", "净盈亏": 100.0, "净收益率": 0.041},
+        {"买入日": "20240115", "卖出日": "20240118", "净盈亏": -600.0, "净收益率": -0.05},
+        {"买入日": "20240328", "卖出日": "20240329", "净盈亏": -100.0, "净收益率": -0.03},
+        {"买入日": "20240401", "卖出日": "20240403", "净盈亏": 200.0, "净收益率": 0.04},
+        {"买入日": "20240402", "卖出日": None, "净盈亏": 50.0, "净收益率": 0.01},
+        {"买入日": "20241231", "卖出日": "20250102", "净盈亏": 80.0, "净收益率": 0.03},
+    ])
+    yearly = lc.period_summary(trades, "year").set_index("期间")
+    row = yearly.loc["2024"]
+    assert row["买入笔数"] == 6 and row["平仓笔数"] == 5
+    assert row["胜率"] == pytest.approx(3 / 5)
+    assert row["大亏笔数"] == 1 and row["大亏率"] == pytest.approx(1 / 5)
+    assert row["最大单笔亏损"] == pytest.approx(-0.05)
+    assert row["最大亏损额"] == pytest.approx(-600.0)
+    assert row["已实现盈亏"] == pytest.approx(-320.0)
+    assert row["平均净收益率"] == pytest.approx((0.041 - 0.05 - 0.03 + 0.04 + 0.03) / 5)
+
+    quarterly = lc.period_summary(trades, "quarter").set_index("期间")
+    assert list(quarterly.index) == ["2024Q1", "2024Q2", "2024Q4"]
+    q1 = quarterly.loc["2024Q1"]
+    assert q1["买入笔数"] == 3 and q1["平仓笔数"] == 3
+    assert q1["胜率"] == pytest.approx(1 / 3)
+    assert q1["大亏笔数"] == 1 and q1["大亏率"] == pytest.approx(1 / 3)
+    q2 = quarterly.loc["2024Q2"]
+    assert q2["买入笔数"] == 2 and q2["平仓笔数"] == 1
+    assert q2["最大单笔亏损"] == 0.0 and q2["最大亏损额"] == 0.0
+
+    monthly = lc.period_summary(trades, "month").set_index("期间")
+    jan = monthly.loc["2024-01"]
+    assert jan["买入笔数"] == 2 and jan["平仓笔数"] == 2
+    assert jan["胜率"] == pytest.approx(0.5)
+    assert jan["大亏笔数"] == 1 and jan["大亏率"] == pytest.approx(0.5)
+    assert monthly.loc["2024-04", "买入笔数"] == 2
+
+    strict = lc.period_summary(trades, "year", big_loss_threshold=-0.10).set_index("期间")
+    assert strict.loc["2024", "大亏笔数"] == 0
+
+    md = lc.period_markdown(yearly.reset_index(), "年份")
+    assert ("| 年份 | 买入笔数 | 平仓笔数 | 胜率 | 大亏笔数 | 大亏率 | "
+            "最大单笔亏损 | 最大亏损额 | 已实现盈亏 | 平均净收益率 |") in md
+    assert "| 2024 | 6 | 5 | 60.00% | 1 | 20.00% | -5.00% | -600.00 | -320.00 | +0.62% |" in md
+
+
+def test_period_summary_empty_only_open_and_invalid_freq():
+    empty = lc.period_summary(pd.DataFrame(), "year")
+    assert empty.empty and list(empty.columns) == lc.PERIOD_COLUMNS
+    only_open = lc.period_summary(pd.DataFrame([
+        {"买入日": "20240402", "卖出日": None, "净盈亏": 50.0, "净收益率": 0.01},
+    ]), "year").set_index("期间")
+    row = only_open.loc["2024"]
+    assert row["买入笔数"] == 1 and row["平仓笔数"] == 0
+    assert pd.isna(row["胜率"]) and row["大亏笔数"] == 0 and pd.isna(row["大亏率"])
+    with pytest.raises(ValueError):
+        lc.period_summary(pd.DataFrame([
+            {"买入日": "20240102", "卖出日": "20240103", "净盈亏": 1.0, "净收益率": 0.01},
+        ]), "week")
+
+
 def test_script_defaults():
     spec = importlib.util.spec_from_file_location(
         "live_compound_script",
@@ -324,3 +428,5 @@ def test_script_defaults():
     assert args.start == "20180101"
     assert args.capital == 200000.0
     assert args.ratio == 0.15
+    assert args.big_loss == -0.05
+    assert module.parse_args(["--big-loss=-0.1"]).big_loss == -0.1

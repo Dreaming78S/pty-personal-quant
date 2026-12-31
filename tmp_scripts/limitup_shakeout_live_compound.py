@@ -2,7 +2,7 @@
 
 规则见仓库根目录《当前实盘策略.md》：
 - 初始资金 20 万元，每笔预算 = 前一交易日收盘总资产 × 15%；
-- A 组隔夜：量比 1.5~4、成交额 [1,5) 亿、换手率 <15%、未触板；
+- A 组隔夜：量比 1.5~4、成交额 [1,5) 亿、自由流通换手率 <23%、未触板，收盘价上浮 1% 限价；
 - B 组观察：A 池外，量比 1.5~5、未刺破前收、未炸板、T+1 低开 0.8%~4.5%；
 - 每组每日最多 3 只（种子 999 固定随机抽取），先 A 后 B，共享现金；
 - 止盈 +4.1%（按实际买入价向上取到分），T+2~T+4 执行，T+4 尾盘卖出；
@@ -68,6 +68,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help=f"过户费率（双边），默认 {Account.transfer}")
     parser.add_argument("--slippage", type=float, default=Account.slippage,
                         help=f"单边滑点，默认 {Account.slippage}")
+    parser.add_argument("--big-loss", type=float, default=lc.BIG_LOSS_THRESHOLD,
+                        help=("大亏阈值：已平仓单笔净收益率 <= 该值计入大亏，"
+                              f"默认 {lc.BIG_LOSS_THRESHOLD:g}"
+                              f"（{lc.BIG_LOSS_THRESHOLD:.0%}）"))
     board = parser.add_mutually_exclusive_group()
     board.add_argument("--fetch-board", dest="fetch_board", action="store_true", default=False,
                        help="缺失五分钟线时联网补取 BaoStock/Hugging Face（默认只读本地缓存）")
@@ -138,8 +142,10 @@ def load_inputs(args):
     if hits.empty:
         return dates, pd.DataFrame(), pd.DataFrame(), set()
     turnover = base.db.read_df(
-        """SELECT trade_date AS hit_date, ts_code, turnover_rate
-           FROM hit_limit_up_shakeout WHERE trade_date BETWEEN %s AND %s""",
+        """SELECT h.trade_date AS hit_date, h.ts_code, h.turnover_rate, dbs.turnover_rate_f
+           FROM hit_limit_up_shakeout h
+           LEFT JOIN daily_basic dbs ON dbs.ts_code=h.ts_code AND dbs.trade_date=h.trade_date
+           WHERE h.trade_date BETWEEN %s AND %s""",
         (start, end),
     )
     turnover["hit_date"] = turnover["hit_date"].astype(str)
@@ -227,22 +233,35 @@ def _needs_forward_bars(orders: pd.DataFrame, prices: pd.DataFrame, dates: list[
 
 
 def render_report(args, account, dates, stats, daily, trades, skipped, yearly, groups, out_dir=None):
+    big_loss = float(getattr(args, "big_loss", lc.BIG_LOSS_THRESHOLD))
     last = daily.iloc[-1]
     closed = trades.dropna(subset=["卖出日"])
     win = f"{(closed['净盈亏'] > 0).mean():.2%}" if len(closed) else "无平仓"
     realized = closed["净盈亏"].sum() if len(closed) else 0.0
     floating = trades.loc[trades["卖出日"].isna(), "净盈亏"].sum() if len(trades) else 0.0
     profit = last["净资产"] - account.capital
+    if len(closed):
+        closed_ret = pd.to_numeric(closed["净收益率"], errors="coerce")
+        closed_pnl = pd.to_numeric(closed["净盈亏"], errors="coerce")
+        big_count = int((closed_ret <= big_loss + 1e-12).sum())
+        big_line = (f"大亏口径：已平仓单笔净收益率 ≤ {big_loss:.2%}，"
+                    f"大亏 {big_count} 笔（大亏率 {big_count / len(closed):.2%}），"
+                    f"最大单笔亏损 {min(0.0, float(closed_ret.min())):.2%}"
+                    f"（{min(0.0, float(closed_pnl.min())):,.2f} 元）")
+    else:
+        big_line = f"大亏口径：已平仓单笔净收益率 ≤ {big_loss:.2%}，无平仓"
     lines = [
         f"涨停洗盘实盘策略（A+B 共享资金）复利回测 {dates[0]} ~ {dates[-1]}",
-        "A 组隔夜：量比 1.5~4、成交额 [1,5) 亿、换手率 <15%、未触板；",
+        f"A 组隔夜：量比 1.5~4、成交额 [1,5) 亿、自由流通换手率 <{lc.A_FREE_TURNOVER_MAX}%、未触板，收盘价上浮 1% 限价；",
         "B 组观察：A 池外，量比 1.5~5、未刺破前收、未炸板、T+1 低开 0.8%~4.5%；",
+        "B 组触板核验使用 BaoStock，回测另用 Hugging Face 备用行情，名单可能与实盘卡不同。",
         f"每组每日最多 3 只，随机种子 {lc.SEED}；止盈 +{lc.TARGET:.1%}（向上取分），T+2~T+4，跌停/停牌顺延。",
         f"初始资金 {account.capital:,.2f} 元，每笔 {account.ratio:.2%}（前一交易日收盘净资产），100 股一手",
         (f"命中 {stats.get('hits', 0)} 条，A 池 {stats.get('a_pool', 0)} 只（入选 {stats.get('a_selected', 0)}），"
          f"B 池 {stats.get('b_pool', 0)} 只（缺口通过 {stats.get('b_gap_passed', 0)}，入选 {stats.get('b_selected', 0)}），"
          f"待核验 {stats.get('pending', 0)} 条"),
         f"实际买入 {len(trades)} 笔，跳过 {len(skipped)} 笔，平仓 {len(closed)} 笔，平仓胜率 {win}",
+        big_line,
         (f"期末净资产 {last['净资产']:,.2f} 元，现金 {last['现金']:,.2f} 元，"
          f"持仓 {int(last['持仓数'])} 只，市值 {last['持仓市值']:,.2f} 元"),
         (f"总盈亏 {profit:+,.2f} 元，已实现 {realized:+,.2f} 元，浮动 {floating:+,.2f} 元，"
@@ -256,10 +275,28 @@ def render_report(args, account, dates, stats, daily, trades, skipped, yearly, g
         lines.append("跳过原因 " + str(skipped["原因"].value_counts().to_dict()))
     if daily["缺行情持仓数"].sum():
         lines.append(f"缺行情 {int(daily['缺行情持仓数'].sum())} 个持仓日，沿用最近可见价格估值")
-    lines.append("记账口径：每日先买后卖、卖出款下一交易日可用；A 组按 T+1 集合竞价开盘价成交，"
+    lines.append("记账口径：每日先买后卖、卖出款下一交易日可用；A 组限价取 T 日收盘价 × 1.01 向下取分与次日涨停价的较低值，"
+                 "开盘价高于限价则跳过，不模拟撤单前的盘中成交。"
                  "B 组按开盘价附近成交记账（委托限价为开盘价×1.01 向下取分与涨停价较低者），"
                  "日线触价成交为近似；除权除息按复权因子折算目标价、持仓市值和赎回收益，"
                  "成交价/卖出价保留原始价格，复权卖出价按买入日口径列示。")
+    lines.append("分年度/季度/月度交易表现按买入日归属，胜率与大亏仅统计已平仓交易；"
+                 "胜率 = 净盈亏 > 0 的平仓笔数 / 平仓笔数，"
+                 f"大亏 = 单笔净收益率 ≤ {big_loss:.2%}，"
+                 "最大单笔亏损与最大亏损额无亏损时记 0。")
+    period_specs = [
+        ("年度交易表现", "年份", lc.period_summary(trades, "year", big_loss)),
+        ("季度交易表现", "季度", lc.period_summary(trades, "quarter", big_loss)),
+        ("月度交易表现", "月份", lc.period_summary(trades, "month", big_loss)),
+    ]
+    period_formatters = {
+        "胜率": lambda v: "-" if pd.isna(v) else f"{float(v):.2%}",
+        "大亏率": lambda v: "-" if pd.isna(v) else f"{float(v):.2%}",
+        "最大单笔亏损": lambda v: "-" if pd.isna(v) else f"{float(v):.2%}",
+        "最大亏损额": lambda v: "-" if pd.isna(v) else f"{float(v):,.2f}",
+        "已实现盈亏": lambda v: "-" if pd.isna(v) else f"{float(v):,.2f}",
+        "平均净收益率": lambda v: "-" if pd.isna(v) else f"{float(v):+.2%}",
+    }
     print("\n".join(lines))
     print(yearly.to_string(index=False, formatters={
         **{k: "{:,.2f}".format for k in ("期初资产", "期末资产", "年度盈亏")},
@@ -270,26 +307,40 @@ def render_report(args, account, dates, stats, daily, trades, skipped, yearly, g
             **{k: "{:,.2f}".format for k in ("已实现盈亏", "浮动盈亏", "合计盈亏")},
             "胜率": "{:.2%}".format, "平均净收益率": "{:+.2%}".format,
         }))
+    for title, _, frame in period_specs:
+        print(f"\n{title}（按买入日归属，已平仓口径；大亏 = 净收益率 ≤ {big_loss:.2%}）")
+        print(frame.to_string(index=False, formatters=period_formatters))
 
     if not args.generate_report:
         return None
     out = out_dir or (Path(args.output_dir) / f"limitup_shakeout_live_compound_{datetime.now():%Y%m%d_%H%M%S_%f}")
     out.mkdir(parents=True, exist_ok=True)
     for name, frame in (("daily", daily), ("trades", trades), ("skipped", skipped),
-                        ("yearly", yearly), ("groups", groups)):
+                        ("yearly", yearly), ("groups", groups),
+                        ("trade_stats_yearly", period_specs[0][2]),
+                        ("trade_stats_quarterly", period_specs[1][2]),
+                        ("trade_stats_monthly", period_specs[2][2])):
         frame.to_csv(out / f"{name}.csv", index=False, encoding="utf-8-sig",
                      float_format="%.10f")
-    chart_paths = write_charts(daily, trades, yearly, groups, out, account.capital)
+    chart_paths = write_charts(daily, trades, yearly, groups, out, account.capital,
+                               big_loss_threshold=big_loss)
     if chart_paths:
         print(f"已生成图表 {len(chart_paths)} 张：{out.resolve() / 'figures'}")
     config = {**vars(args), "target": lc.TARGET, "seed": lc.SEED,
+              "a_turnover_rate_f_max_exclusive": lc.A_FREE_TURNOVER_MAX,
               "b_gap_range": [lc.B_GAP_LOW, lc.B_GAP_HIGH]}
     table = ["| 年份 | 买入笔数 | 期末资产（元） | 年度收益率 | 年内最大回撤 |",
              "|---|---:|---:|---:|---:|"]
     for y in yearly.itertuples():
         table.append(f"| {y.年份} | {y.买入笔数} | {y.期末资产:,.2f} | "
                      f"{y.年度收益率:+.2%} | {y.年内最大回撤:.2%} |")
-    report = "# " + "\n\n".join(lines) + "\n\n" + "\n".join(table) + """
+    period_sections = [
+        f"## {title}\n\n" + lc.period_markdown(frame, label)
+        for title, label, frame in period_specs
+    ]
+    report = ("# " + "\n\n".join(lines) + "\n\n"
+              "## 年度资产与收益\n\n" + "\n".join(table) + "\n\n"
+              + "\n\n".join(period_sections) + """
 
 ## 图表
 
@@ -310,7 +361,7 @@ def render_report(args, account, dates, stats, daily, trades, skipped, yearly, g
 ## 参数
 
 ```json
-""" + json.dumps(config, ensure_ascii=False, indent=2, default=sorted) + "\n```\n"
+""" + json.dumps(config, ensure_ascii=False, indent=2, default=sorted) + "\n```\n")
     (out / "report.md").write_text(report, encoding="utf-8")
     print(f"报告目录 {out.resolve()}")
     return out
@@ -318,6 +369,8 @@ def render_report(args, account, dates, stats, daily, trades, skipped, yearly, g
 
 def main(argv=None):
     args = parse_args(argv)
+    if not -1 < args.big_loss < 0:
+        raise SystemExit("--big-loss 须在 (-1, 0) 内，例如 -0.05 表示大亏阈值 -5%")
     try:
         account = Account(capital=args.capital, ratio=args.ratio,
                           commission=args.commission, min_commission=args.min_commission,
@@ -325,15 +378,8 @@ def main(argv=None):
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
     dates, samples, prices, suspend_set = load_inputs(args)
-    if samples.empty:
-        orders = pd.DataFrame(columns=[
-            "hit_date", "buy_date", "ts_code", "name", "group", "buy_limit_raw",
-            "entry_gap", "volume_ratio", "amount_yi", "turnover_rate", "t_board_status"])
-        stats = dict.fromkeys(("hits", "a_pool", "a_selected", "b_pool", "b_gap_passed",
-                               "b_selected", "pending", "excluded"), 0)
-    else:
-        orders, stats = lc.prepare_live_orders(
-            samples, cache_only=not args.fetch_board, hf_fallback=True)
+    orders, stats = lc.prepare_live_orders(
+        samples, cache_only=not args.fetch_board, hf_fallback=True)
     date_set = set(dates)
     orders = orders[orders["buy_date"].isin(date_set)].reset_index(drop=True)
     print(f"A 组入选 {stats['a_selected']}，B 组入选 {stats['b_selected']}，待核验 {stats['pending']}")

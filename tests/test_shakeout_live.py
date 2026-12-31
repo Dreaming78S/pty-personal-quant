@@ -14,7 +14,8 @@ def stock(i, **changes):
     return dict(dict(ts_code=f"{i:06d}.SZ", name=f"股票{i}", hit_date=DATE,
                      t_open_raw=10.5, t_high_raw=10.6, t_low_raw=10., t_close_raw=10.2,
                      t_up_limit=11., volume=150, prev_volume=100, amount=100000,
-                     turnover_rate=14.9, factor=1., prev_close=10., prev_factor=1.), **changes)
+                     turnover_rate=14.9, turnover_rate_f=19.5,
+                     factor=1., prev_close=10., prev_factor=1.), **changes)
 
 
 def test_live_a_first_and_b_not_capped_before_open():
@@ -30,12 +31,28 @@ def test_price_bounds_and_adjusted_support():
     assert live.opening_range(13.29) == (Decimal("12.70"), Decimal("13.18"))
     assert live.opening_range(20) == (Decimal("19.10"), Decimal("19.84"))
     rows = pd.DataFrame([
-        stock(0, t_low_raw=9), stock(1, turnover_rate=15),
+        stock(0, t_low_raw=9), stock(1, turnover_rate_f=23),
         stock(2, t_low_raw=9, factor=2, prev_factor=2, amount=500000),
         stock(3, t_low_raw=9, factor=2, prev_factor=1, amount=500000),
         stock(4, t_up_limit=None), stock(5, volume=501),
     ])
     assert live.classify(rows, DATE).group.tolist() == ["A", "B", "排除", "B", "待核验", "排除"]
+
+
+def test_live_free_turnover_card_and_missing_data():
+    rows = pd.DataFrame([
+        stock(1, turnover_rate=18, turnover_rate_f=22.9999),
+        stock(2, turnover_rate_f=23, t_low_raw=9),
+        stock(3, turnover_rate_f=None),
+    ])
+    sections, active, incomplete = live.sections(DATE, [], rows)
+    assert active and incomplete
+    card = "\n".join(sections)
+    assert "自由流通换手率 22.9999%" in card
+    assert "自由流通换手率 23%，刺破前收" in card
+    assert "自由流通换手率缺失或无效" in card
+    assert "自由流通换手率 < 23%" in live.RULES
+    assert live.classify(rows.drop(columns="turnover_rate_f"), DATE).group.eq("待核验").all()
 
 
 def test_intraday_failure_uses_only_verified_data(monkeypatch, tmp_path):
@@ -65,6 +82,8 @@ def test_only_live_cli_and_card(monkeypatch):
     monkeypatch.setattr(notify, "send_message", lambda url, msg, secret: sent.append(msg))
     preview = CliRunner().invoke(app, ["notify", "--live", "--dry-run"])
     assert preview.exit_code == 0 and "2026-12-28" in preview.output and not sent
+    assert "参考限价 10.30 元" in preview.output and "信号日收盘价上浮 1%" in preview.output
+    assert "申请撤销未成交部分" in preview.output and "09:30 起确认撤单结果" in preview.output
     assert "9.75～10.11" in preview.output and "2026-12-31" in preview.output
     assert CliRunner().invoke(app, ["notify", "--live"]).exit_code == 0
     assert len(sent) == 1 and notify.LIVE_MESSAGE_KEY in sent[0].title
@@ -78,3 +97,4 @@ def test_only_live_cli_and_card(monkeypatch):
 def test_no_hits():
     sections, active, incomplete = live.sections(DATE, [], pd.DataFrame())
     assert not active and not incomplete and "无新开仓计划" in sections[0]
+    assert "信号日收盘价 × 1.01" in live.RULES

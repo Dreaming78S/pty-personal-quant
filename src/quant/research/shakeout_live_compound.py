@@ -18,6 +18,7 @@ from quant.research.shakeout_compound import Account, LOT
 
 SEED = 999
 MAX_PER_GROUP = 3
+A_FREE_TURNOVER_MAX = 23  # T 日 daily_basic.turnover_rate_f，单位为百分点，上限不含
 TARGET = 0.041
 B_GAP_LOW = -0.045
 B_GAP_HIGH = -0.008
@@ -25,10 +26,15 @@ EPS = 1e-9
 LIMIT_EPS = 1e-6
 GROUP_A = "A"
 GROUP_B = "B"
+BIG_LOSS_THRESHOLD = -0.05  # 已平仓单笔净收益率 <= 该值视为大亏
+PERIOD_COLUMNS = [
+    "期间", "买入笔数", "平仓笔数", "胜率", "大亏笔数", "大亏率",
+    "最大单笔亏损", "最大亏损额", "已实现盈亏", "平均净收益率",
+]
 
 TRADE_COLUMNS = [
     "组别", "信号日", "股票代码", "名称", "买入日", "上日净资产", "每笔预算",
-    "开盘缺口", "量比", "T日成交额(亿)", "T日换手率", "委托限价", "成交价",
+    "开盘缺口", "量比", "T日成交额(亿)", "T日换手率", "T日自由流通换手率", "委托限价", "成交价",
     "手数", "股数", "买入费用", "买入总成本", "止盈目标价", "买入复权因子",
     "卖出日", "卖出方式", "卖出价", "卖出复权因子", "复权卖出价", "卖出费用",
     "卖出净回款", "期末持仓市值", "净盈亏", "净收益率",
@@ -48,6 +54,18 @@ def select_capped(index, date: str, seed: int = SEED, limit: int = MAX_PER_GROUP
     return np.random.default_rng(_seed(date, seed)).choice(arr, limit, replace=False)
 
 
+def a_pool_masks(work: pd.DataFrame, basic: pd.Series) -> tuple[pd.Series, pd.Series]:
+    """实盘卡和复利回测共用。返回 A 组资格及因数据不足无法确认资格的掩码。"""
+    eligible = basic & work.ratio.le(4) & work.t_board_touch.eq(False).fillna(False)
+    amount_ok = work.amount_yi.ge(1) & work.amount_yi.lt(5)
+    rate = work.turnover_rate_f
+    known = rate.ge(0) & np.isfinite(rate)
+    turn_ok = known & rate.lt(A_FREE_TURNOVER_MAX)
+    # 已因其他条件确定不属于 A 的，仍可按 B 组规则观察。
+    missing = eligible & ((work.amount_yi.isna() & (turn_ok | ~known)) | (amount_ok & ~known))
+    return eligible & amount_ok & turn_ok, missing
+
+
 def classify_rows(
     rows: pd.DataFrame,
     target: str,
@@ -65,7 +83,7 @@ def classify_rows(
     flags_fn = board_break_flags if flags_fn is None else flags_fn
     work = rows.sort_values("ts_code").reset_index(drop=True)
     for key in ("t_open_raw", "t_high_raw", "t_low_raw", "t_close_raw", "t_up_limit",
-                "volume", "prev_volume", "amount", "turnover_rate", "factor",
+                "volume", "prev_volume", "amount", "turnover_rate", "turnover_rate_f", "factor",
                 "prev_close", "prev_factor"):
         if key not in work.columns:
             work[key] = np.nan
@@ -82,13 +100,7 @@ def classify_rows(
         # 外部行情断连时只使用已经核验的缓存，未知样本不纳入。
         flags = flags_fn(work, eligible=check, cache_only=True, hf_fallback=hf_fallback)
     work = work.join(flags)
-    amount_ok = work.amount_yi.ge(1) & work.amount_yi.lt(5)
-    turn_ok = work.turnover_rate.ge(0) & work.turnover_rate.lt(15)
-    untouched = work.t_board_touch.eq(False).fillna(False)
-    a_pool = basic & work.ratio.le(4) & amount_ok & turn_ok & untouched
-    missing_a = (basic & work.ratio.le(4) & untouched
-                 & ((work.amount.isna() & (turn_ok | work.turnover_rate.isna()))
-                    | (amount_ok & work.turnover_rate.isna())))
+    a_pool, missing_a = a_pool_masks(work, basic)
     b_pool = check & ~a_pool & ~missing_a & work.passed_board_intact
     unknown = (work.ratio.isna() | ~work.t_close_raw.gt(0) | missing_a
                | (basic & ~a_pool & ~work.support_known)
@@ -126,6 +138,19 @@ def valid_factor(value, default: float = 1.0) -> float:
     return number if isfinite(number) and number > 0 else default
 
 
+def a_limit_price(close_raw: float, up_limit: float | None = None) -> float:
+    """A 组隔夜限价。盘后卡片只知 T 日收盘价，回测还需核对次日涨停价。"""
+    if not isfinite(close_raw) or close_raw <= 0:
+        return float("nan")
+    price = (Decimal(str(close_raw)) * Decimal("1.01")).quantize(
+        Decimal("0.01"), rounding=ROUND_FLOOR)
+    if up_limit is None:
+        return float(price)
+    if not isfinite(up_limit) or up_limit <= 0:
+        return float("nan")
+    return min(float(price), up_limit)
+
+
 def b_limit_price(open_raw: float, up_limit: float) -> float:
     """B 组买入限价 = min(开盘价×1.01 向下取分, 当日涨停价)。"""
     if not isfinite(open_raw) or open_raw <= 0:
@@ -152,7 +177,8 @@ def prepare_live_orders(
     返回 ``(orders, stats)``；B 组在这里完成缺口筛选与抽签。
     """
     columns = ["hit_date", "buy_date", "ts_code", "name", "group", "buy_limit_raw",
-               "entry_gap", "volume_ratio", "amount_yi", "turnover_rate", "t_board_status"]
+               "entry_gap", "volume_ratio", "amount_yi", "turnover_rate", "turnover_rate_f",
+               "t_board_status"]
     stats = dict.fromkeys(
         ("hits", "a_pool", "a_selected", "b_pool", "b_gap_passed", "b_selected",
          "pending", "excluded"), 0)
@@ -192,7 +218,8 @@ def prepare_live_orders(
                        if pd.notna(open_raw) and pd.notna(close_raw) and close_raw > 0
                        else np.nan)
             if group == GROUP_A:
-                limit = float(up_limit) if pd.notna(up_limit) and up_limit > 0 else np.nan
+                limit = a_limit_price(float(close_raw), float(up_limit)) \
+                    if pd.notna(close_raw) and pd.notna(up_limit) else np.nan
             else:
                 limit = b_limit_price(float(open_raw), float(up_limit)) \
                     if pd.notna(open_raw) and pd.notna(up_limit) else np.nan
@@ -207,6 +234,7 @@ def prepare_live_orders(
                 "volume_ratio": float(row.ratio) if pd.notna(row.ratio) else np.nan,
                 "amount_yi": float(row.amount_yi) if pd.notna(row.amount_yi) else np.nan,
                 "turnover_rate": float(row.turnover_rate) if pd.notna(row.turnover_rate) else np.nan,
+                "turnover_rate_f": row.turnover_rate_f,
                 "t_board_status": str(getattr(row, "t_board_status", "") or ""),
             }
 
@@ -320,6 +348,8 @@ def simulate_live(
                     reason = "开盘价高于委托限价"
                 else:
                     price = bar["open"] * (1 + account.slippage)
+                    if group == GROUP_A:
+                        price = min(price, limit)
                     reserve_price = limit * (1 + account.slippage)
                     qty = account.shares(min(budget, cash), reserve_price)
                     if not qty:
@@ -352,6 +382,7 @@ def simulate_live(
                                 "量比": float(getattr(row, "volume_ratio", np.nan)),
                                 "T日成交额(亿)": float(getattr(row, "amount_yi", np.nan)),
                                 "T日换手率": float(getattr(row, "turnover_rate", np.nan)),
+                                "T日自由流通换手率": float(getattr(row, "turnover_rate_f", np.nan)),
                                 "委托限价": limit,
                                 "成交价": price,
                                 "手数": qty // LOT,
@@ -494,3 +525,112 @@ def group_summary(trades: pd.DataFrame) -> pd.DataFrame:
             "合计盈亏": total, "平均净收益率": float(frame["净收益率"].mean()),
         })
     return pd.DataFrame(rows, columns=columns)
+
+
+def _period_labels(buy_dates: pd.Series, freq: str) -> pd.Series:
+    raw = (buy_dates.astype(str).str.strip()
+           .str.replace("-", "", regex=False)
+           .str.replace(r"\.0$", "", regex=True))
+    dates = pd.to_datetime(raw, format="%Y%m%d", errors="coerce")
+    key = str(freq).strip().lower()
+    if key in ("y", "year"):
+        return dates.dt.strftime("%Y")
+    if key in ("q", "quarter"):
+        return dates.dt.strftime("%Y") + "Q" + dates.dt.quarter.astype("Int64").astype(str)
+    if key in ("m", "month"):
+        return dates.dt.strftime("%Y-%m")
+    raise ValueError("freq 仅支持 year / quarter / month")
+
+
+def period_summary(
+    trades: pd.DataFrame,
+    freq: str = "year",
+    big_loss_threshold: float = BIG_LOSS_THRESHOLD,
+) -> pd.DataFrame:
+    """按买入日归属汇总年度/季度/月度胜率与大亏情况。
+
+    买入笔数包含未平仓交易；胜率、大亏、最大亏损、已实现盈亏和平均净收益率
+    只统计已平仓交易。大亏指单笔净收益率 <= ``big_loss_threshold``。
+    """
+    if trades is None or trades.empty or "买入日" not in trades.columns:
+        return pd.DataFrame(columns=PERIOD_COLUMNS)
+    frame = trades.copy()
+    frame["_period"] = _period_labels(frame["买入日"], freq)
+    frame = frame.loc[frame["_period"].notna()]
+    if frame.empty:
+        return pd.DataFrame(columns=PERIOD_COLUMNS)
+    frame["_ret"] = (pd.to_numeric(frame["净收益率"], errors="coerce")
+                     if "净收益率" in frame.columns else np.nan)
+    frame["_pnl"] = (pd.to_numeric(frame["净盈亏"], errors="coerce")
+                     if "净盈亏" in frame.columns else np.nan)
+    closed_flag = (frame["卖出日"].notna() if "卖出日" in frame.columns
+                   else pd.Series(False, index=frame.index))
+    frame["_closed"] = closed_flag & frame["_ret"].notna() & frame["_pnl"].notna()
+    threshold = float(big_loss_threshold)
+    rows = []
+    for period, group in frame.groupby("_period", sort=True):
+        closed = group.loc[group["_closed"]]
+        closed_count = len(closed)
+        if closed_count:
+            wins = int((closed["_pnl"] > 0).sum())
+            big_count = int((closed["_ret"] <= threshold + 1e-12).sum())
+            rows.append({
+                "期间": str(period),
+                "买入笔数": len(group),
+                "平仓笔数": closed_count,
+                "胜率": wins / closed_count,
+                "大亏笔数": big_count,
+                "大亏率": big_count / closed_count,
+                "最大单笔亏损": min(0.0, float(closed["_ret"].min())),
+                "最大亏损额": min(0.0, float(closed["_pnl"].min())),
+                "已实现盈亏": float(closed["_pnl"].sum()),
+                "平均净收益率": float(closed["_ret"].mean()),
+            })
+        else:
+            rows.append({
+                "期间": str(period),
+                "买入笔数": len(group),
+                "平仓笔数": 0,
+                "胜率": np.nan,
+                "大亏笔数": 0,
+                "大亏率": np.nan,
+                "最大单笔亏损": np.nan,
+                "最大亏损额": np.nan,
+                "已实现盈亏": 0.0,
+                "平均净收益率": np.nan,
+            })
+    return pd.DataFrame(rows, columns=PERIOD_COLUMNS)
+
+
+def period_markdown(summary: pd.DataFrame, period_label: str = "期间") -> str:
+    """把 ``period_summary`` 结果格式化成 Markdown 表格。"""
+    headers = [period_label, *PERIOD_COLUMNS[1:]]
+    lines = [
+        "| " + " | ".join(headers) + " |",
+        "|" + "|".join(["---"] + ["---:"] * (len(headers) - 1)) + "|",
+    ]
+
+    def pct(value) -> str:
+        return "-" if pd.isna(value) else f"{float(value):.2%}"
+
+    def signed_pct(value) -> str:
+        return "-" if pd.isna(value) else f"{float(value):+.2%}"
+
+    def money(value) -> str:
+        return "-" if pd.isna(value) else f"{float(value):,.2f}"
+
+    for row in summary.itertuples(index=False):
+        values = [
+            str(row.期间),
+            str(int(row.买入笔数)),
+            str(int(row.平仓笔数)),
+            pct(row.胜率),
+            str(int(row.大亏笔数)),
+            pct(row.大亏率),
+            pct(row.最大单笔亏损),
+            money(row.最大亏损额),
+            money(row.已实现盈亏),
+            signed_pct(row.平均净收益率),
+        ]
+        lines.append("| " + " | ".join(values) + " |")
+    return "\n".join(lines)

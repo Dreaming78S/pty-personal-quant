@@ -10,13 +10,15 @@ import pandas as pd
 
 from quant.data import db
 from quant.research.shakeout_board import board_break_flags
+from quant.research.shakeout_live_compound import A_FREE_TURNOVER_MAX, a_limit_price, a_pool_masks
 
 logger = logging.getLogger(__name__)
 MAX_PER_GROUP = 3
 SEED = 999
 RULES = (
     "**实盘规则速查**\n"
-    "A 隔夜 · 未触板，量比 1.5～4，成交额 1 亿至不足 5 亿，换手 < 15%。\n"
+    f"A 隔夜 · 未触板，量比 1.5～4，成交额 1 亿至不足 5 亿，自由流通换手率 < {A_FREE_TURNOVER_MAX}%。\n"
+    "隔夜限价取信号日收盘价 × 1.01 向下取分，不超过次日涨停价。\n"
     "B 观察 · A 池外，量比 1.5～5，未刺破前收、未炸板，次日低开 0.8%～4.5%。\n"
     "每组最多 3 只 · 单只上限 15% · 止盈 4.1% · T+4 到期"
 )
@@ -28,9 +30,10 @@ def load_rows(target: str, previous: str) -> pd.DataFrame:
         """SELECT h.ts_code, h.name, h.trade_date AS hit_date,
                   d.open AS t_open_raw, d.high AS t_high_raw, d.low AS t_low_raw,
                   d.close AS t_close_raw, l.up_limit AS t_up_limit,
-                  d.vol AS volume, p.vol AS prev_volume, d.amount, h.turnover_rate,
+                  d.vol AS volume, p.vol AS prev_volume, d.amount, dbs.turnover_rate_f,
                   a.adj_factor AS factor, p.close AS prev_close, b.adj_factor AS prev_factor
            FROM hit_limit_up_shakeout h
+           LEFT JOIN daily_basic dbs ON dbs.ts_code=h.ts_code AND dbs.trade_date=h.trade_date
            LEFT JOIN daily d ON d.ts_code=h.ts_code AND d.trade_date=h.trade_date
            LEFT JOIN stk_limit l ON l.ts_code=h.ts_code AND l.trade_date=h.trade_date
            LEFT JOIN adj_factor a ON a.ts_code=h.ts_code AND a.trade_date=h.trade_date
@@ -51,8 +54,10 @@ def opening_range(close: float) -> tuple[Decimal, Decimal]:
 def classify(rows: pd.DataFrame, target: str) -> pd.DataFrame:
     """A 先定资格再抽签。B 等到次日开盘筛完缺口后才能抽签。"""
     work = rows.sort_values("ts_code").reset_index(drop=True)
+    if "turnover_rate_f" not in work:
+        work["turnover_rate_f"] = np.nan
     for key in ("t_open_raw", "t_high_raw", "t_low_raw", "t_close_raw", "t_up_limit",
-                "volume", "prev_volume", "amount", "turnover_rate", "factor",
+                "volume", "prev_volume", "amount", "turnover_rate_f", "factor",
                 "prev_close", "prev_factor"):
         work[key] = pd.to_numeric(work[key], errors="coerce").astype(float)
     work["ratio"] = work.volume / work.prev_volume.where(work.prev_volume > 0)
@@ -68,14 +73,7 @@ def classify(rows: pd.DataFrame, target: str) -> pd.DataFrame:
         logger.exception("五分钟行情补取失败，实盘卡仅使用已核验的缓存")
         flags = board_break_flags(work, eligible=check, cache_only=True)
     work = work.join(flags)
-    amount_ok = work.amount_yi.ge(1) & work.amount_yi.lt(5)
-    turn_ok = work.turnover_rate.ge(0) & work.turnover_rate.lt(15)
-    untouched = work.t_board_touch.eq(False).fillna(False)
-    a_pool = basic & work.ratio.le(4) & amount_ok & turn_ok & untouched
-    # 日线字段缺失时，不能将资格未明的 A 组股票转入 B 组。
-    missing_a = (basic & work.ratio.le(4) & untouched
-                 & ((work.amount.isna() & (turn_ok | work.turnover_rate.isna()))
-                    | (amount_ok & work.turnover_rate.isna())))
+    a_pool, missing_a = a_pool_masks(work, basic)
     b_pool = check & ~a_pool & ~missing_a & work.passed_board_intact
     unknown = (work.ratio.isna() | ~work.t_close_raw.gt(0) | missing_a
                | (basic & ~a_pool & ~work.support_known)
@@ -92,10 +90,17 @@ def classify(rows: pd.DataFrame, target: str) -> pd.DataFrame:
     return work
 
 
+def _free_turnover(rate: float) -> str:
+    # 保留数据库精度，避免 22.9999% 在卡片上被显示成 23%。
+    return f"自由流通换手率 {rate:.6f}".rstrip("0").rstrip(".") + "%"
+
+
 def _reason(r) -> str:
     if r.group == "待核验":
         if r.t_board_status not in ("未触板", "未核验五分钟"):
             return r.t_board_status
+        if r.ratio <= 4 and 1 <= r.amount_yi < 5 and not (0 <= r.turnover_rate_f < np.inf):
+            return "自由流通换手率缺失或无效"
         return "日线或复权数据不全"
     if r.passed_board_break:
         return f"炸板，完整封板线 {r.t_full_bars} 根"
@@ -108,8 +113,8 @@ def _reason(r) -> str:
         reasons.append(f"量比 {r.ratio:.2f}")
     if not 1 <= r.amount_yi < 5:
         reasons.append(f"成交额 {r.amount_yi:.2f} 亿")
-    if r.turnover_rate >= 15:
-        reasons.append(f"换手 {r.turnover_rate:.2f}%")
+    if r.turnover_rate_f >= A_FREE_TURNOVER_MAX:
+        reasons.append(_free_turnover(r.turnover_rate_f))
     if not r.support:
         reasons.append("刺破前收")
     return "，".join(reasons) or "未通过筛选"
@@ -136,13 +141,15 @@ def sections(target: str, future: list[str], rows: pd.DataFrame) -> tuple[list[s
     action = "交易计划" if active else ("暂无可确认名单" if len(pending) else "无新开仓计划")
     parts = [f"**{next_day} · {action}**\n命中 {len(plan)} 只　｜　A 隔夜 {len(a)} 只　｜　B 观察 {len(b)} 只"]
     if not a.empty:
-        lines = ["**A 组　隔夜委托**　按次日有效涨停价挂限价单"]
+        lines = ["**A 组　隔夜委托**　信号日收盘价上浮 1% 向下取分，不超过次日涨停价"]
         for r in a.itertuples():
-            lines.append(f"**{r.name}** {r.ts_code}　收 {r.t_close_raw:.2f}\n"
-                         f"量比 {r.ratio:.2f} · 成交 {r.amount_yi:.2f} 亿 · 换手 {r.turnover_rate:.2f}%")
+            lines.append(f"**{r.name}** {r.ts_code}　收 {r.t_close_raw:.2f}　"
+                         f"**参考限价 {a_limit_price(r.t_close_raw):.2f} 元**\n"
+                         f"量比 {r.ratio:.2f} · 成交 {r.amount_yi:.2f} 亿 · {_free_turnover(r.turnover_rate_f)}")
         if extra:
             lines.append(f"已按种子 {SEED} 从 {len(a) + extra} 只中抽取 3 只，其余不转 B 组。")
-        lines.append("竞价后核对成交与可用现金，未成交撤单，不追买。")
+        lines.append("09:25 核对成交，申请撤销未成交部分，不等回落。09:30 起确认撤单结果。"
+                     "撤单生效前若成交，按实际成交均价执行原卖出规则。")
         parts.append("\n".join(lines))
     if not b.empty:
         lines = ["**B 组　09:25 核对开盘价**　低开 0.8%～4.5%，含两端"]
@@ -164,7 +171,7 @@ def sections(target: str, future: list[str], rows: pd.DataFrame) -> tuple[list[s
             lines.append("仅列前 6 只，全部命中见涨停洗盘明细。")
         parts.append("\n".join(lines))
     if active:
-        parts.append("**资金与退出**\n每只上限为前一日收盘总资产的 15%，预留费用，100 股取整。先 A 后 B，持仓不重复买。\n"
+        parts.append("**资金与退出**\n每只上限为前一日收盘总资产的 15%，预留费用，100 股取整。先 A 后 B，B 组以券商显示的可用资金为准，持仓不重复买。\n"
                      f"若成交，{date_at(1, 'T+2')} 至 {date_at(3, 'T+4')} 按成交均价 **+4.1%** 止盈（向上取分）。"
                      "到期尾盘卖出，无法成交则顺延。")
     else:

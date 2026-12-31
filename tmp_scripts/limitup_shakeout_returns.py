@@ -12,8 +12,8 @@
 4. T 日量比：volume(T) / volume(T-1) ∈ DEFAULT_VOLUME_RATIO_RANGE
    （默认见 DEFAULT_VOLUME_RATIO_RANGE，可用 --volume-ratio-range 调整；
    0 表示该侧不设限）。
-5. T 日成交额（亿元）和换手率（百分数）分别由 DEFAULT_AMOUNT_RANGE 和
-   DEFAULT_TURNOVER_RANGE 控制，均为 [下限, 上限)，默认不限，0 表示该侧不限。
+5. T 日成交额（亿元）和自由流通换手率（百分数）分别由 DEFAULT_AMOUNT_RANGE 和
+   DEFAULT_TURNOVER_RANGE 控制，均为 [下限, 上限)，0 表示该侧不限。
 6. T+1 买入低开：raw_open(T+1) / raw_close(T) - 1 ∈ DEFAULT_ENTRY_GAP
    （原始价口径，与软件显示价格一致；DEFAULT_ENTRY_GAP 支持多区间并集）
 7. 信号日最低价相对前一交易日收盘（后复权 low(T) vs close(T-1)）：
@@ -61,7 +61,7 @@
     uv run python tmp_scripts/limitup_shakeout_returns.py --sell-n 3 --report  # 最多持有到 T+3
     uv run python tmp_scripts/limitup_shakeout_returns.py --volume-ratio-range 1.5 --report
     uv run python tmp_scripts/limitup_shakeout_returns.py --volume-ratio-range 1.5 5 --report
-    uv run python tmp_scripts/limitup_shakeout_returns.py --amount-range 1 5 --turnover-range 0 15 --report
+    uv run python tmp_scripts/limitup_shakeout_returns.py --amount-range 1 5 --turnover-range 0 23 --report
     uv run python tmp_scripts/limitup_shakeout_returns.py --low-break-mode break --report
     uv run python tmp_scripts/limitup_shakeout_returns.py --low-break-mode any --report
     uv run python tmp_scripts/limitup_shakeout_returns.py --board-break-mode break --report
@@ -122,13 +122,13 @@ DEFAULT_CLOSE_CHG = (0, 0.11)
 DEFAULT_N_DAYS_RISE = "unlimited"
 # T 日量比区间：vol(T)/vol(T-1) ∈ [lower, upper]。
 # None 表示该侧不设限；CLI 用 0 表示该侧不设限。
-DEFAULT_VOLUME_RATIO_RANGE: tuple[float | None, float | None] = (1.5, 4)
+DEFAULT_VOLUME_RATIO_RANGE: tuple[float | None, float | None] = (1.5, 5)
 
 # 命中日两个区间均含下限、不含上限。None 或 0 表示对应一侧不限。
 # 成交额（亿元）示例 (1, 5) 表示 1 亿 ≤ 成交额 < 5 亿。
-DEFAULT_AMOUNT_RANGE: tuple[float | None, float | None] = (1, 5)
-# 换手率（百分数）示例 (None, 15) 表示换手率 < 15%
-DEFAULT_TURNOVER_RANGE: tuple[float | None, float | None] = (None, 15)
+DEFAULT_AMOUNT_RANGE: tuple[float | None, float | None] = (None, 5)
+# 自由流通换手率（daily_basic.turnover_rate_f，百分数），上限不含 23%。
+DEFAULT_TURNOVER_RANGE: tuple[float | None, float | None] = (None, 23)
 
 # 自定义剔除信号日（在二次筛选之后执行）：
 # - "some_date": 要剔除的交易日集合，支持 "YYYYMMDD" / "YYYY-MM-DD"；
@@ -141,15 +141,15 @@ DEFAULT_TURNOVER_RANGE: tuple[float | None, float | None] = (None, 15)
 #   {"some_date": {"20241008"}, "daily_single_max_limit": 5, "random_seed": 42}
 DEFAULT_EXCLUDE_SIGNAL_DAYS: dict = {
     "some_date": set(),
-    "daily_single_max_limit": 3,
-    "random_seed": 999,
+    "daily_single_max_limit": 999,
+    "random_seed": 1997,
 }
 
 # T+1 买入低开区间，可表示多个闭区间的并集：
 #   ((-0.06, -0.01),)                       → 仅 [-6%, -1%]
 #   ((-0.06, -0.01), (-0.09, -0.08))        → [-6%, -1%] ∪ [-9%, -8%]
 # CLI 也可直接写：--entry-gap -0.06 -0.01 -0.09 -0.08
-DEFAULT_ENTRY_GAP: tuple[tuple[float, float], ...] = ((-0.045, -0.008),)
+DEFAULT_ENTRY_GAP: tuple[tuple[float, float], ...] = ((-0.11, 0.01),)
 
 # T+1 限价买入下探深度 delta（百分点）：0 = 开盘价买入
 DEFAULT_DELTA = 0
@@ -158,7 +158,7 @@ DEFAULT_DELTA = 0
 # - "no_break": 只选未刺破（low(T) >= close(T-1)），等价于旧 require_low_support=True
 # - "break":    只选刺破（low(T) < close(T-1)）
 # - "any":      不要求
-DEFAULT_LOW_BREAK_MODE = "no_break"
+DEFAULT_LOW_BREAK_MODE = "any"
 LOW_BREAK_MODES = ("no_break", "break", "any")
 
 # 信号日炸板按有成交的完整五分钟线判断。无法判定不入选 break / no_break。
@@ -234,6 +234,7 @@ CONTEXT_CN = {
     "t_circ_mv_yi": "T日收盘后流通市值(亿元)",
     "t_amount_yi": "命中日成交额(亿元)",
     "t_turnover_rate": "命中日换手率(%)",
+    "t_turnover_rate_f": "命中日自由流通换手率(%)",
     "amount_ratio_t_prev": "T成交额/T-1成交额",
     "t_open_vs_prev_close_adj": "T日开盘相对T-1收盘(后复权)",
     "t_close_vs_prev_close_adj": "T日收盘相对T-1收盘(后复权)",
@@ -288,6 +289,7 @@ CASH_TRADES_COLUMN_ORDER = [
     "t_circ_mv_yi",
     "t_amount_yi",
     "t_turnover_rate",
+    "t_turnover_rate_f",
     "volume_ratio",
     "amount_ratio_t_prev",
     "t_open_vs_prev_close_adj",
@@ -871,7 +873,7 @@ def parse_args(
         ("--amount-range", "命中日成交额（亿元）", DEFAULT_AMOUNT_RANGE),
         (
             "--turnover-range",
-            "命中日换手率（百分数，15 表示百分之十五）",
+            "命中日自由流通换手率（turnover_rate_f，百分数，23 表示百分之二十三）",
             DEFAULT_TURNOVER_RANGE,
         ),
     ):
@@ -1058,7 +1060,7 @@ def parse_args(
     try:
         args.volume_ratio_range = normalize_volume_ratio_range(raw_volume_ratio_range)
         args.amount_range = _normalize_bounds(args.amount_range, "命中日成交额")
-        args.turnover_range = _normalize_bounds(args.turnover_range, "命中日换手率")
+        args.turnover_range = _normalize_bounds(args.turnover_range, "命中日自由流通换手率")
     except ValueError as exc:
         parser.error(str(exc))
     try:
@@ -1304,7 +1306,7 @@ def load_prices(codes: list[str], min_date: str, max_date: str) -> pd.DataFrame:
                 f"""
                 SELECT d.ts_code, d.trade_date, d.open, d.high, d.low, d.close,
                        d.pre_close, d.vol, d.amount, a.adj_factor, l.down_limit,
-                       l.up_limit, b.circ_mv, b.turnover_rate
+                       l.up_limit, b.circ_mv, b.turnover_rate, b.turnover_rate_f
                 FROM daily d
                 LEFT JOIN adj_factor a
                   ON a.ts_code = d.ts_code AND a.trade_date = d.trade_date
@@ -1349,7 +1351,7 @@ def load_prices_by_keys(keys, chunk_size: int = PRICE_KEY_CHUNK) -> pd.DataFrame
                 f"""
                 SELECT d.ts_code, d.trade_date, d.open, d.high, d.low, d.close,
                        d.pre_close, d.vol, d.amount, a.adj_factor, l.down_limit,
-                       l.up_limit, b.circ_mv, b.turnover_rate
+                       l.up_limit, b.circ_mv, b.turnover_rate, b.turnover_rate_f
                 FROM daily d
                 LEFT JOIN adj_factor a
                   ON a.ts_code = d.ts_code AND a.trade_date = d.trade_date
@@ -1369,10 +1371,9 @@ def load_prices_by_keys(keys, chunk_size: int = PRICE_KEY_CHUNK) -> pd.DataFrame
 def _finalize_prices(prices: pd.DataFrame) -> pd.DataFrame:
     if prices.empty:
         return prices
-    if "turnover_rate" in prices:
-        prices["turnover_rate"] = pd.to_numeric(
-            prices["turnover_rate"], errors="coerce"
-        )
+    for col in ("turnover_rate", "turnover_rate_f"):
+        if col in prices:
+            prices[col] = pd.to_numeric(prices[col], errors="coerce")
     for col in (
         "open",
         "high",
@@ -1491,7 +1492,7 @@ def build_samples(
 
     volume_ratio_range 为 T 日量比闭区间 (lower, upper)：vol(T)/vol(T-1) 在区间内才纳入；
     None 或 (None, None) 表示不启用。
-    amount_range（亿元）和 turnover_range（百分数）均为 T 日左闭右开区间。
+    amount_range（亿元）和 turnover_range（自由流通换手率，百分数）均为 T 日左闭右开区间。
 
     compute_reasons=False 时跳过逐行排除原因（网格搜索用不到，可省数秒）。
     """
@@ -1500,10 +1501,11 @@ def build_samples(
     low_break_mode = normalize_low_break_mode(low_break_mode)
     board_break_mode = normalize_board_break_mode(board_break_mode)
     amount_range = _normalize_bounds(amount_range, "命中日成交额")
-    turnover_range = _normalize_bounds(turnover_range, "命中日换手率")
-    # 兼容直接传入旧版行情帧的研究脚本。
-    if "turnover_rate" not in prices:
-        prices = prices.assign(turnover_rate=np.nan)
+    turnover_range = _normalize_bounds(turnover_range, "命中日自由流通换手率")
+    # 兼容旧版行情帧，自由流通换手率缺失时不以普通换手率代替。
+    for col in ("turnover_rate", "turnover_rate_f"):
+        if col not in prices:
+            prices = prices.assign(**{col: np.nan})
     samples = _merge_role(
         hits,
         prices,
@@ -1518,6 +1520,7 @@ def build_samples(
             "vol": "t_vol",
             "amount": "t_amount",
             "turnover_rate": "t_turnover_rate",
+            "turnover_rate_f": "t_turnover_rate_f",
             "circ_mv": "t_circ_mv",
             "adj_open": "t_adj_open",
             "adj_low": "t_adj_low",
@@ -1888,7 +1891,7 @@ def build_samples(
     )
     samples["passed_amount"] = signal_in_range(samples["t_amount_yi"], amount_range)
     samples["passed_turnover"] = signal_in_range(
-        samples["t_turnover_rate"], turnover_range
+        samples["t_turnover_rate_f"].where(samples["t_turnover_rate_f"].ge(0)), turnover_range
     )
     # 信号日最低价（后复权）相对前一交易日收盘价（后复权）：
     # passed_low_support = 未刺破，passed_low_break = 刺破。
@@ -2020,7 +2023,7 @@ def _exclusion_reason(
                 reasons.append("T日量比不在区间")
     for flag, column, name in (
         ("passed_amount", "t_amount_yi", "成交额"),
-        ("passed_turnover", "t_turnover_rate", "换手率"),
+        ("passed_turnover", "t_turnover_rate_f", "自由流通换手率"),
     ):
         if not row[flag]:
             reasons.append(
@@ -2893,6 +2896,7 @@ def build_export_context(included: pd.DataFrame) -> pd.DataFrame:
             "t_circ_mv_yi": (included["t_circ_mv"] / 10000.0).round(2).to_numpy(),
             "t_amount_yi": included.get("t_amount_yi", np.nan),
             "t_turnover_rate": included.get("t_turnover_rate", np.nan),
+            "t_turnover_rate_f": included.get("t_turnover_rate_f", np.nan),
             "volume_ratio": included["volume_ratio"].round(4).to_numpy(),
             "amount_ratio_t_prev": included["amount_ratio_t_prev"].round(4).to_numpy(),
             "t_board_break": board_break.array,
@@ -3130,7 +3134,7 @@ def build_cash_report(
         f"- T 日量比区间：`{fmt_volume_ratio_range(args.volume_ratio_range)}`"
         "（T 成交量/T-1 成交量）",
         f"- 命中日成交额（亿元）：`{fmt_signal_range(args.amount_range)}`",
-        f"- 命中日换手率（%）：`{fmt_signal_range(args.turnover_range)}`",
+        f"- 命中日自由流通换手率（%）：`{fmt_signal_range(args.turnover_range)}`",
         f"- 涨幅条件：{fmt_n_days_rise(args.n_days_rise)}",
         f"- T+1 买入低开区间（原始价，相对 T 日收盘）：`{fmt_entry_gap_ranges(args.entry_gap)}`",
         f"- 买入 delta：`{args.delta:g}%`（0 = 开盘价买入）",
@@ -3360,7 +3364,7 @@ def main(
         f"{fmt_volume_ratio_range(args.volume_ratio_range)}"
     )
     print(f"  命中日成交额（亿元）：{fmt_signal_range(args.amount_range)}")
-    print(f"  命中日换手率（%）：{fmt_signal_range(args.turnover_range)}")
+    print(f"  命中日自由流通换手率（%）：{fmt_signal_range(args.turnover_range)}")
     print(
         "  信号日规则（二次筛选后）："
         f"{fmt_signal_day_exclusions(DEFAULT_EXCLUDE_SIGNAL_DAYS)}"
@@ -3530,6 +3534,7 @@ def main(
             "volume_ratio_range": list(args.volume_ratio_range),
             "amount_range": list(args.amount_range),
             "turnover_range": list(args.turnover_range),
+            "turnover_field": "daily_basic.turnover_rate_f",
             "exclude_signal_days": (
                 {
                     "rules": {
