@@ -1,16 +1,9 @@
-import importlib.util
 import json
-from pathlib import Path
 
 import pandas as pd
 import pytest
 
-
-SPEC = importlib.util.spec_from_file_location(
-    "shakeout_returns", Path(__file__).resolve().parents[1] / "tmp_scripts/limitup_shakeout_returns.py"
-)
-cash = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(cash)
+from quant.research.shakeout import returns as cash
 
 
 @pytest.mark.parametrize("flag", ["--amount-range", "--turnover-range"])
@@ -82,5 +75,38 @@ def test_signal_filters_and_report(monkeypatch, tmp_path):
     assert meta["amount_range"] == [1., 5.]
     assert meta["turnover_range"] == [None, 23.]
     assert meta["turnover_field"] == "daily_basic.turnover_rate_f"
+    assert meta["big_loss_pct"] == 8.0
+    assert (folder / "cash_period_stats.csv").exists()
     report = (folder / "report.md").read_text(encoding="utf-8")
     assert "[1, 5)" in report and "命中日自由流通换手率（%）：`< 23`" in report
+    assert "## 盈亏比与大亏率" in report
+    assert "### 按年" in report and "### 按季度" in report and "### 按月" in report
+
+
+def test_big_loss_pct_cli_and_period_stats():
+    assert cash.parse_args(["--big-loss-pct", "5"]).big_loss_pct == 5.0
+    with pytest.raises(SystemExit):
+        cash.parse_args(["--big-loss-pct", "0"])
+
+    trades = pd.DataFrame({
+        "hit_date": ["20240102", "20240115", "20240328", "20240402", "20240701"],
+        "net_return": [0.041, -0.05, -0.03, -0.10, 0.04],
+    })
+    stats = cash.trade_period_stats(trades, 8.0)
+    overall = stats["全部"].iloc[0]
+    assert overall["样本数"] == 5
+    assert overall["盈亏比"] == pytest.approx((0.041 + 0.04) / 2 / 0.06)
+    assert overall["大亏笔数"] == 1
+    assert overall["大亏率"] == pytest.approx(1 / 5)
+
+    quarterly = stats["按季度"].set_index("期间")
+    assert quarterly.loc["2024Q1", "样本数"] == 3
+    assert quarterly.loc["2024Q1", "大亏笔数"] == 0
+    assert quarterly.loc["2024Q2", "大亏率"] == pytest.approx(1.0)
+    monthly = stats["按月"].set_index("期间")
+    assert monthly.loc["2024-01", "样本数"] == 2
+    assert stats["按年"].set_index("期间").loc["2024", "大亏笔数"] == 1
+
+    strict = cash.trade_period_stats(trades, 5.0)["全部"].iloc[0]
+    assert strict["大亏笔数"] == 2 and strict["大亏率"] == pytest.approx(2 / 5)
+    assert cash.format_period_stats(stats["全部"]).iloc[0]["盈亏比"] == "0.68"

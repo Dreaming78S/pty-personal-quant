@@ -1,40 +1,49 @@
-import importlib.util
-from pathlib import Path
-
 import pandas as pd
 import pytest
 
-ROOT = Path(__file__).resolve().parents[1]
-SPEC = importlib.util.spec_from_file_location(
-    "limitup_shakeout_returns_board_break",
-    ROOT / "tmp_scripts" / "limitup_shakeout_returns.py",
-)
-MODULE = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(MODULE)
+from quant.research.shakeout import returns as MODULE
 
 
 def _frame(high, up_limit):
     return pd.DataFrame({"t_high_raw": high, "t_up_limit": up_limit})
 
 
-def test_normalize_board_break_mode():
-    assert MODULE.normalize_board_break_mode("break") == "break"
-    assert MODULE.normalize_board_break_mode(" NO_BREAK ") == "no_break"
-    assert MODULE.normalize_board_break_mode("any") == "any"
-    with pytest.raises(ValueError):
-        MODULE.normalize_board_break_mode("some")
-    with pytest.raises(ValueError):
-        MODULE.normalize_board_break_mode(None)
+def test_normalize_board_break_modes():
+    assert MODULE.normalize_board_break_modes("break") == ("break",)
+    assert MODULE.normalize_board_break_modes(" ANY ") == ("any",)
+    assert MODULE.normalize_board_break_modes(("break", "touch")) == ("break", "touch")
+    assert MODULE.normalize_board_break_modes("break,touch") == ("break", "touch")
+    assert MODULE.normalize_board_break_modes(
+        ["no_touch", "break", "break"]
+    ) == ("no_touch", "break")
+    for bad in ("some", None, [], "", ("any", "break")):
+        with pytest.raises(ValueError):
+            MODULE.normalize_board_break_modes(bad)
 
 
-@pytest.mark.parametrize("mode", ["no_break", "any", "no_touch", "break"])
-def test_board_break_mode_follows_config_and_cli(monkeypatch, mode):
+@pytest.mark.parametrize(
+    "mode, expected",
+    [
+        ("touch", ("touch",)),
+        ("break", ("break",)),
+        ("no_touch", ("no_touch",)),
+        ("any", ("any",)),
+        (("break", "no_touch"), ("break", "no_touch")),
+    ],
+)
+def test_board_break_mode_follows_config_and_cli(monkeypatch, mode, expected):
     # 回测时经常修改文件顶部的个人参数，显式传参应覆盖这些默认值。
-    assert MODULE.BOARD_BREAK_MODES == ("break", "no_break", "no_touch", "any")
-    assert MODULE.DEFAULT_BOARD_BREAK_MODE in MODULE.BOARD_BREAK_MODES
+    assert MODULE.BOARD_BREAK_MODES == ("break", "touch", "no_touch", "any")
+    default_modes = MODULE.normalize_board_break_modes(MODULE.DEFAULT_BOARD_BREAK_MODE)
+    assert set(default_modes) <= set(MODULE.BOARD_BREAK_MODES)
     monkeypatch.setattr(MODULE, "DEFAULT_BOARD_BREAK_MODE", mode)
-    assert MODULE.parse_args([]).board_break_mode == mode
-    assert MODULE.parse_args(["--board-break-mode", "no_break"]).board_break_mode == "no_break"
+    assert MODULE.parse_args([]).board_break_mode == expected
+    assert MODULE.parse_args(
+        ["--board-break-mode", "break", "touch"]
+    ).board_break_mode == ("break", "touch")
+    assert MODULE.parse_args(
+        ["--board-break-mode", "break,touch"]
+    ).board_break_mode == ("break", "touch")
 
 
 def test_fmt_board_break_mode_texts():
@@ -43,8 +52,12 @@ def test_fmt_board_break_mode_texts():
         for mode in MODULE.BOARD_BREAK_MODES
     }
     assert "炸板" in texts["break"]
-    assert "未炸板" in texts["no_break"]
-    assert texts["any"] == "不要求"
+    assert "触板但不是炸板" in texts["touch"]
+    assert "不触板" in texts["no_touch"]
+    assert texts["any"] == "不限"
+    assert MODULE.fmt_board_break_mode(("break", "no_touch")) == (
+        "炸板（存在五分钟一字K线） + 不触板"
+    )
 
 
 @pytest.mark.parametrize("high", [11.0, 10.999999999])
@@ -52,15 +65,20 @@ def test_daily_touch_alone_does_not_prove_break(high):
     flags = MODULE.board_break_flags(_frame([high], [11.0]))
     assert flags.t_board_touch.iloc[0]
     assert not flags.passed_board_break.iloc[0]
-    assert not flags.passed_board_intact.iloc[0]
-    assert not MODULE.board_break_mask(flags, "no_touch").iloc[0]
+    assert pd.isna(MODULE.board_break_category(flags).iloc[0])
+    for mode in ("break", "touch", "no_touch"):
+        assert not MODULE.board_break_mask(flags, mode).iloc[0]
+    assert MODULE.board_break_mask(flags, "any").iloc[0]
 
 
-def test_board_break_flags_below_limit_is_intact():
+def test_board_break_flags_below_limit_is_no_touch():
     flags = MODULE.board_break_flags(_frame([10.9], [11.0]))
 
     assert bool(flags["passed_board_break"].iloc[0]) is False
     assert bool(flags["passed_board_intact"].iloc[0]) is True
+    assert MODULE.board_break_category(flags).iloc[0] == "no_touch"
+    assert MODULE.board_break_mask(flags, "no_touch").iloc[0]
+    assert not MODULE.board_break_mask(flags, ("break", "touch")).iloc[0]
 
 
 @pytest.mark.parametrize(
@@ -77,6 +95,11 @@ def test_board_break_flags_missing_data_judged_unknown(high, up_limit):
 
     assert bool(flags["passed_board_break"].iloc[0]) is False
     assert bool(flags["passed_board_intact"].iloc[0]) is False
+    assert pd.isna(MODULE.board_break_category(flags).iloc[0])
+    for mode in MODULE.BOARD_BREAK_MODES:
+        if mode != "any":
+            assert not MODULE.board_break_mask(flags, mode).iloc[0]
+    assert MODULE.board_break_mask(flags, "any").iloc[0]
 
 
 def test_board_break_flags_without_columns():
@@ -84,36 +107,53 @@ def test_board_break_flags_without_columns():
 
     assert flags["passed_board_break"].tolist() == [False, False]
     assert flags["passed_board_intact"].tolist() == [False, False]
+    assert MODULE.board_break_mask(flags, ("break", "touch", "no_touch")).tolist() == [
+        False, False,
+    ]
 
 
-def _passed_frame():
-    return pd.DataFrame(
-        {
-            "passed_board_break": [True, False, False],
-            "passed_board_intact": [False, True, False],
-        }
-    )
+def _category_frame():
+    return pd.DataFrame({
+        "t_board_touch": pd.array([True, True, False, pd.NA], dtype="boolean"),
+        "t_full_bars": pd.array([3, 0, 0, pd.NA], dtype="Int64"),
+        "passed_board_break": [True, False, False, False],
+    })
 
 
-def test_board_break_mask_modes():
-    samples = _passed_frame()
+def test_board_break_mask_modes_are_disjoint_and_cover_known():
+    samples = _category_frame()
+    assert MODULE.board_break_category(samples).tolist()[:3] == [
+        "break", "touch", "no_touch",
+    ]
+    assert pd.isna(MODULE.board_break_category(samples).iloc[3])
 
     break_mask = MODULE.board_break_mask(samples, "break")
-    intact_mask = MODULE.board_break_mask(samples, "no_break")
+    touch_mask = MODULE.board_break_mask(samples, "touch")
+    no_touch_mask = MODULE.board_break_mask(samples, "no_touch")
     any_mask = MODULE.board_break_mask(samples, "any")
+    combined = MODULE.board_break_mask(samples, ("break", "touch", "no_touch"))
 
-    assert break_mask.tolist() == [True, False, False]
-    assert intact_mask.tolist() == [False, True, False]
-    assert any_mask.tolist() == [True, True, True]
+    assert break_mask.tolist() == [True, False, False, False]
+    assert touch_mask.tolist() == [False, True, False, False]
+    assert no_touch_mask.tolist() == [False, False, True, False]
+    assert any_mask.tolist() == [True, True, True, True]
+    assert combined.tolist() == [True, True, True, False]
+    assert (
+        break_mask.astype(int) + touch_mask.astype(int) + no_touch_mask.astype(int)
+    ).tolist() == [1, 1, 1, 0]
+    assert MODULE.board_break_mask(samples, ("break", "touch")).tolist() == [
+        True, True, False, False,
+    ]
 
 
 def test_board_break_mask_treats_unknown_as_excluded():
-    # 第三行两列均为 False（无法判定）：break 与 no_break 都不得纳入。
-    samples = _passed_frame()
+    # 第四行无法判定：break/touch/no_touch 都不得纳入，仅 any 保留。
+    samples = _category_frame()
 
-    assert not MODULE.board_break_mask(samples, "break").iloc[2]
-    assert not MODULE.board_break_mask(samples, "no_break").iloc[2]
-    assert MODULE.board_break_mask(samples, "any").iloc[2]
+    assert not MODULE.board_break_mask(samples, "break").iloc[3]
+    assert not MODULE.board_break_mask(samples, "touch").iloc[3]
+    assert not MODULE.board_break_mask(samples, "no_touch").iloc[3]
+    assert MODULE.board_break_mask(samples, "any").iloc[3]
 
 
 def _included_frame(with_flag: bool) -> pd.DataFrame:

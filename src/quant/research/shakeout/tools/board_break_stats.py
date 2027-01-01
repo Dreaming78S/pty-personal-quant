@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 """研究 limit_up_shakeout 信号日是否炸板对净收益的影响（全面版）。
 
-新版逐笔表以信号日有成交的固定五分钟线开高低收全为涨停价且日线收盘未封判断炸板。
+新版逐笔表按导出时选择的滚动或固定五分钟窗口判断炸板。
 旧文件只支持日线触板统计，报告单独标记旧口径。未知值不归入未炸板组。
 比较两组请用 --board-break-mode any --report 生成逐笔表。
 
@@ -11,7 +11,7 @@
 截断的 T+2收盘对T+1开盘涨幅（后复权）作为无纪律口径的对照。
 
 用法（在仓库根目录执行）：
-    uv run python tmp_scripts/limitup_shakeout_board_break_stats.py \
+    uv run python -m quant.research.shakeout board-break-stats \
         outputs/limitup_shakeout_returns_20261214_230748/cash_trades.csv
 
 输出（CSV 同目录）：
@@ -133,6 +133,8 @@ def enrich_board_break(trades: pd.DataFrame, cache_path: Path
         "有成交的固定五分钟线开高低收全为涨停价且当日收盘未封"
         if current else "旧版日线触板统计，仅判断最高价触板，未核验五分钟封板"
     )
+    if current and "信号日炸板判定口径" in df and df["信号日炸板判定口径"].eq("rolling").any():
+        df.attrs["definition"] = "有成交的滚动五分钟窗口开高低收全为涨停价且当日收盘未封（步长一分钟，不跨午休）"
     if COL_FLAG in df:
         flags = df[COL_FLAG].astype("string").str.lower().map(
             {"true": "是", "false": "否", "1": "是", "0": "否", "1.0": "是", "0.0": "否"}

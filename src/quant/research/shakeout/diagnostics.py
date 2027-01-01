@@ -4,8 +4,8 @@ from itertools import product
 import numpy as np
 import pandas as pd
 
-from quant.research.shakeout_events import OUT, PAST
-from quant.research.shakeout_search import GRID, PERIODS, conditions, combine, period
+from .events import OUT, PAST
+from .search import GRID, PERIODS, conditions, combine, period
 
 
 def volume_screen(f, turnover=15, ratio=4, amount=5):

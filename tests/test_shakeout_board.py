@@ -1,14 +1,13 @@
-"""信号日固定五分钟炸板判定，所有行情均用离线样本。"""
+"""信号日固定和滚动五分钟炸板判定，所有行情均用离线样本。"""
 from contextlib import contextmanager
-from importlib.util import module_from_spec, spec_from_file_location
-from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 
 import pandas as pd
 import pytest
 
-from quant.research import shakeout_board as board
-from quant.research import shakeout_hf as hf
+from quant.research.shakeout import board, hf, returns
+from quant.research.shakeout.tools import board_break_stats as stats
 
 CODE = "000001.SZ"
 DAY = "20261225"
@@ -119,10 +118,6 @@ def test_retry_only_required_dates_and_reuse_cache(monkeypatch):
 
 
 def test_report_preserves_unknown_and_distinguishes_touch(tmp_path):
-    spec = spec_from_file_location("board_stats", Path(__file__).resolve().parents[1]
-                                   / "tmp_scripts/limitup_shakeout_board_break_stats.py")
-    stats = module_from_spec(spec)
-    spec.loader.exec_module(stats)
     df = pd.DataFrame({"信号日是否触板": [True]*3, "信号日是否炸板": [True, False, None],
                        "信号日炸板核验": ["炸板", "触板无完整封板线", "无五分钟行情"]})
     report = stats.enrich_board_break(df, tmp_path / "unused.csv")
@@ -137,6 +132,105 @@ def minutes():
     df.loc[1:5, hf.PRICES] = 11.000002
     df.loc[121:125, hf.PRICES] = 11.
     return df
+
+
+def rolling_minutes(start, length):
+    raw = minutes()
+    raw.loc[:, hf.PRICES] = [10., 10.3, 9.9, 10.]
+    raw.loc[start:start + length - 1, hf.PRICES] = 11.
+    return raw
+
+
+@pytest.mark.parametrize("start,length,span", [
+    (8, 6, "09:37～09:42"),  # 09:37 上板，09:43 开板
+    (8, 5, "09:37～09:42"),
+    (8, 4, None),
+    (1, 5, "09:30～09:35"),  # 集合竞价低于涨停，不混入连续交易
+    (119, 5, None),  # 午休前两分钟、午休后三分钟
+    (123, 5, "13:02～13:07"),
+])
+@pytest.mark.parametrize("with_bao", [False, True])
+def test_rolling_board_windows(start, length, span, with_bao):
+    hf.cache_minutes(rolling_minutes(start, length), CODE, DAY)
+    if with_bao:
+        board.cache_bars(hf.five_minute_bars(CODE, DAY, cache_only=True), CODE, DAY)
+    fixed = board.board_break_flags(sample(), hf_fallback=True, window="fixed")
+    assert returns.board_break_category(fixed).at[21] == "touch"
+    flags = board.board_break_flags(sample(), hf_fallback=True, window="rolling")
+    assert flags.at[21, "t_full_bars"] == 0
+    assert returns.board_break_mask(flags, "break").at[21] == bool(span)
+    assert returns.board_break_mask(flags, "touch").at[21] == (span is None)
+    if span:
+        assert flags.at[21, "t_rolling_window"] == span
+    else:
+        assert pd.isna(flags.at[21, "t_rolling_window"])
+
+
+def test_rolling_tdx_cache_is_local_validated_and_isolated(monkeypatch):
+    board.cache_bars(bars(), CODE, DAY)
+    monkeypatch.setattr(hf, "_download", lambda *_: pytest.fail("已有通达信缓存，无需联网"))
+    path = board.tdx_cache_path(CODE, DAY)
+    path.parent.mkdir(parents=True)
+    raw = rolling_minutes(4, 6).iloc[1:]
+    raw.to_csv(path, index=False)
+    for cache_only in (True, False):
+        flags = board.board_break_flags(sample(), window="rolling", cache_only=cache_only, hf_fallback=True)
+        assert returns.board_break_category(flags).at[21] == "break"
+        assert flags.at[21, "t_board_status"].startswith("通达信 · ")
+    assert not hf.cache_path(CODE, DAY).exists()
+    assert returns.board_break_category(board.board_break_flags(sample())).at[21] == "touch"
+    raw.assign(source="tdx_transactions").to_csv(path, index=False)
+    flags = board.board_break_flags(sample(), window="rolling", hf_fallback=True)
+    assert flags.at[21, "t_board_status"].startswith("通达信分笔合成 · ")
+    raw.iloc[1:].to_csv(path, index=False)
+    flags = board.board_break_flags(sample(), window="rolling", hf_fallback=True)
+    assert pd.isna(returns.board_break_category(flags).at[21])
+    assert "时段不完整" in flags.at[21, "t_board_status"]
+
+
+def test_rolling_unknown_and_fetch(monkeypatch):
+    board.cache_bars(bars(), CODE, DAY)
+    monkeypatch.setattr(hf, "_download", lambda *_: pytest.fail("只读模式禁止联网"))
+    flags = board.board_break_flags(sample(), hf_fallback=True, window="rolling")
+    assert pd.isna(returns.board_break_category(flags).at[21])
+    assert not returns.board_break_mask(flags, ("touch", "break")).at[21]
+    assert returns.board_break_mask(flags, "any").at[21]
+    assert "缺少一分钟缓存" in flags.at[21, "t_board_status"]
+    monkeypatch.setattr(hf, "_download", lambda *_: rolling_minutes(4, 6))
+    flags = board.board_break_flags(sample(), window="rolling", hf_fallback=True, cache_only=False)
+    assert returns.board_break_category(flags).at[21] == "break"
+    assert hf.cache_path(CODE, DAY).exists()
+
+
+def test_rolling_bad_minutes_and_isolated_touch():
+    frame = bars()
+    board.cache_bars(frame, CODE, DAY)
+    raw = rolling_minutes(4, 6)
+    raw.at[240, "close"] = 10.01
+    hf.cache_minutes(raw, CODE, DAY)
+    flags = board.board_break_flags(sample(), window="rolling", hf_fallback=True)
+    assert pd.isna(returns.board_break_category(flags).at[21])
+    assert "一分钟开高收与日线不符" in flags.at[21, "t_board_status"]
+    frame.loc[0, ["high", "close"]] = [10.3, 10.]
+    board.cache_bars(frame, CODE, DAY)
+    flags = board.board_break_flags(sample(), window="rolling", hf_fallback=True)
+    assert returns.board_break_category(flags).at[21] == "touch"
+
+
+def test_rolling_requires_volume_and_excludes_auction():
+    raw = rolling_minutes(8, 5)
+    raw.loc[8:12, "volume"] = 0
+    raw.loc[0:4, hf.PRICES] = 11.
+    hf.cache_minutes(raw, CODE, DAY)
+    flags = board.board_break_flags(sample().assign(t_open_raw=11.), window="rolling", hf_fallback=True)
+    assert returns.board_break_category(flags).at[21] == "touch"
+
+
+def test_rolling_cli_options():
+    assert returns.parse_args([]).board_window == returns.DEFAULT_BOARD_WINDOW
+    args = returns.parse_args(["--board-window", "fixed", "--fetch-board"])
+    assert args.board_window == "fixed" and not args.board_cache_only
+    assert returns.parse_args(["--board-cache-only"]).board_cache_only
 
 
 def test_hf_fixed_windows_and_cache_isolation(monkeypatch):
@@ -254,3 +348,70 @@ def test_cached_hf_reused_only_if_verified(monkeypatch):
     hf.cache_minutes(raw, CODE, DAY)
     assert board.board_break_flags(sample(), hf_fallback=True, cache_only=False).passed_board_intact.any()
     assert calls == ["BaoStock"]
+
+
+@pytest.mark.parametrize("opening", [True, False])
+def test_fast_hf_values_match_original_windows(opening):
+    raw = minutes()
+    if not opening:
+        raw = raw.iloc[1:]
+    raw.loc[119:122, "low"] = 9.7
+    raw.loc[234:238, "volume"] = 0
+    hf.cache_minutes(raw, CODE, DAY)
+    expected = hf.five_minute_bars(CODE, DAY, cache_only=True)
+    values = board._local_values(hf.cache_path(CODE, DAY), CODE, DAY, minute=True)
+    assert values.tolist() == expected[[*hf.PRICES, "volume"]].values.tolist()
+
+
+def test_fast_cache_rechecks_timestamp_and_prices():
+    frame = board.cache_bars(bars(), CODE, DAY)
+    path = board.cache_path(CODE, DAY)
+    assert board._local_values(path, CODE, DAY) is not None
+    frame.iloc[::-1].to_csv(path, index=False)
+    assert board._local_values(path, CODE, DAY) is None
+    assert board.board_break_flags(sample()).loc[21, "passed_board_intact"]
+    for field, value in [("time", frame.time.iloc[1]), ("low", 12.), ("volume", -1)]:
+        bad = frame.copy()
+        bad.at[0, field] = value
+        bad.to_csv(path, index=False)
+        assert board._local_values(path, CODE, DAY) is None
+        assert pd.isna(board.board_break_flags(sample()).loc[21, "t_full_bars"])
+
+
+def test_parallel_hf_reconnect_order_and_unknown(monkeypatch):
+    # 第二只触发主源重连，并在第一只 HF 下载期间完成自己的补判。
+    released = Event()
+    calls = []
+
+    @contextmanager
+    def session():
+        yield object()
+
+    def download(bs, code, day):
+        calls.append(code)
+        if len(calls) == 2:
+            raise RuntimeError("断线")
+        return pd.DataFrame()
+
+    def fallback(row, *, cache_only):
+        assert not cache_only
+        if row.ts_code == CODE:
+            assert released.wait(5)
+            raise TimeoutError("超时")
+        released.set()
+        return row.Index % 2, "备用核验"
+
+    monkeypatch.setattr(board, "_session", session)
+    monkeypatch.setattr(board, "_download", download)
+    monkeypatch.setattr(board.time, "sleep", lambda _: None)
+    monkeypatch.setattr(board, "_hf_result", fallback)
+    monkeypatch.setattr(board, "HF_WORKERS", 2)
+    data = pd.concat([sample()] * 9, ignore_index=True)
+    data.index = range(15, 6, -1)
+    data["ts_code"] = [f"{n:06d}.SZ" for n in range(1, 10)]
+    result = board.board_break_flags(data, cache_only=False, hf_fallback=True)
+    assert len(calls) == 10
+    assert result.index.equals(data.index)
+    assert pd.isna(result.at[15, "t_full_bars"])
+    assert "超时" in result.at[15, "t_board_status"]
+    assert result.t_full_bars.iloc[1:].tolist() == [0, 1] * 4

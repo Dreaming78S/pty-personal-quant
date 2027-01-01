@@ -16,9 +16,9 @@
 outputs/limitup_shakeout_t1_stats_<时间戳>/。
 
 用法：
-    uv run python tmp_scripts/limitup_shakeout_t1_stats.py
-    uv run python tmp_scripts/limitup_shakeout_t1_stats.py --start 2020-01-01
-    uv run python tmp_scripts/limitup_shakeout_t1_stats.py --no-report
+    uv run python -m quant.research.shakeout t1-stats
+    uv run python -m quant.research.shakeout t1-stats --start 2020-01-01
+    uv run python -m quant.research.shakeout t1-stats --no-report
 """
 
 from __future__ import annotations
@@ -34,16 +34,10 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-ROOT = Path(__file__).resolve().parent.parent
-TMP_DIR = Path(__file__).resolve().parent
-sys.path.insert(0, str(ROOT / "src"))
-sys.path.insert(0, str(TMP_DIR))
-os.chdir(ROOT)
-
 from quant.data import db  # noqa: E402
-from quant.research.exit_tiers import DEFAULT_EXIT_TIERS  # noqa: E402
+from quant.research.shakeout.exits import DEFAULT_EXIT_TIERS
 
-import limitup_shakeout_returns as filtered  # noqa: E402
+from quant.research.shakeout import returns as filtered
 
 # ==============================================================================
 # 统计区间：默认覆盖命中表全部历史

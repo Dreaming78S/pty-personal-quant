@@ -2,24 +2,25 @@
 from __future__ import annotations
 
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
-import logging
-import zlib
 
 import numpy as np
 import pandas as pd
 
 from quant.data import db
-from quant.research.shakeout_board import board_break_flags
-from quant.research.shakeout_live_compound import A_FREE_TURNOVER_MAX, a_limit_price, a_pool_masks
+from quant.research.shakeout.board import board_break_flags
+from quant.research.shakeout.live import (
+    A_FREE_TURNOVER_MAX, B_EXCLUSION_RULE, B_RATIO_THRESHOLD, SEED,
+    a_amount_ok, a_limit_price, classify_rows,
+)
 
-logger = logging.getLogger(__name__)
-MAX_PER_GROUP = 3
-SEED = 999
 RULES = (
     "**实盘规则速查**\n"
-    f"A 隔夜 · 未触板，量比 1.5～4，成交额 1 亿至不足 5 亿，自由流通换手率 < {A_FREE_TURNOVER_MAX}%。\n"
+    f"A 隔夜 · 未触板，自由流通换手率 < {A_FREE_TURNOVER_MAX}%，两档合计最多 3 只。\n"
+    "0 < 量比 < 1.5 时，0 < 成交额 < 2 亿，含不足 1 亿。\n"
+    "1.5 ≤ 量比 ≤ 4 时，1 亿 ≤ 成交额 < 5 亿。\n"
     "隔夜限价取信号日收盘价 × 1.01 向下取分，不超过次日涨停价。\n"
     "B 观察 · A 池外，量比 1.5～5，未刺破前收、未炸板，次日低开 0.8%～4.5%。\n"
+    f"B 组{B_EXCLUSION_RULE}。\n"
     "每组最多 3 只 · 单只上限 15% · 止盈 4.1% · T+4 到期"
 )
 
@@ -53,41 +54,24 @@ def opening_range(close: float) -> tuple[Decimal, Decimal]:
 
 def classify(rows: pd.DataFrame, target: str) -> pd.DataFrame:
     """A 先定资格再抽签。B 等到次日开盘筛完缺口后才能抽签。"""
-    work = rows.sort_values("ts_code").reset_index(drop=True)
-    if "turnover_rate_f" not in work:
-        work["turnover_rate_f"] = np.nan
-    for key in ("t_open_raw", "t_high_raw", "t_low_raw", "t_close_raw", "t_up_limit",
-                "volume", "prev_volume", "amount", "turnover_rate_f", "factor",
-                "prev_close", "prev_factor"):
-        work[key] = pd.to_numeric(work[key], errors="coerce").astype(float)
-    work["ratio"] = work.volume / work.prev_volume.where(work.prev_volume > 0)
-    work["amount_yi"] = work.amount / 100000
-    work["support"] = (work.t_low_raw * work.factor >= work.prev_close * work.prev_factor)
-    work["support_known"] = work[["t_low_raw", "factor", "prev_close", "prev_factor"]].gt(0).all(axis=1)
-    basic = work.ratio.between(1.5, 5) & work.t_close_raw.gt(0)
-    check = basic & work.support_known & work.support
-    try:
-        flags = board_break_flags(work, eligible=check, cache_only=False)
-    except (RuntimeError, OSError):
-        # 外部行情断连时仍可判断所有未触板股。触板股缺少可靠缓存则单列。
-        logger.exception("五分钟行情补取失败，实盘卡仅使用已核验的缓存")
-        flags = board_break_flags(work, eligible=check, cache_only=True)
-    work = work.join(flags)
-    a_pool, missing_a = a_pool_masks(work, basic)
-    b_pool = check & ~a_pool & ~missing_a & work.passed_board_intact
-    unknown = (work.ratio.isna() | ~work.t_close_raw.gt(0) | missing_a
-               | (basic & ~a_pool & ~work.support_known)
-               | (check & ~flags.passed_board_break & ~flags.passed_board_intact))
-    work["group"] = "排除"
-    work.loc[unknown, "group"] = "待核验"
-    work.loc[b_pool, "group"] = "B"
-    work.loc[a_pool, "group"] = "A"
-    if a_pool.sum() > MAX_PER_GROUP:
-        seed = (SEED + zlib.crc32(target.encode("utf-8"))) % 2**32
-        selected = np.random.default_rng(seed).choice(
-            work.index[a_pool].to_numpy(), MAX_PER_GROUP, replace=False)
-        work.loc[a_pool & ~work.index.isin(selected), "group"] = "超额"
-    return work
+    return classify_rows(rows, target, flags_fn=board_break_flags, cache_only=False,
+                         hf_fallback=False, seed=SEED)
+
+
+def _ratio(value: float) -> str:
+    # 避免舍入后看起来跨档。
+    if 0 < value < 1.5 and round(value, 2) == 1.5:
+        return "<1.5"
+    if value > B_RATIO_THRESHOLD and round(value, 2) == B_RATIO_THRESHOLD:
+        return f">{B_RATIO_THRESHOLD}"
+    return f"{value:.2f}"
+
+
+def _amount(value: float) -> str:
+    for boundary in (1, 2, 5):
+        if value < boundary and round(value, 2) == boundary:
+            return f"<{boundary}"
+    return f"{value:.2f}"
 
 
 def _free_turnover(rate: float) -> str:
@@ -96,26 +80,30 @@ def _free_turnover(rate: float) -> str:
 
 
 def _reason(r) -> str:
+    if r.b_excluded:
+        return f"B 组排除，量比 {_ratio(r.ratio)}，{_free_turnover(r.turnover_rate_f)}"
     if r.group == "待核验":
+        if B_RATIO_THRESHOLD < r.ratio <= 5 and not (0 <= r.turnover_rate_f < np.inf):
+            return f"量比 {_ratio(r.ratio)}，自由流通换手率缺失或无效"
         if r.t_board_status not in ("未触板", "未核验五分钟"):
             return r.t_board_status
-        if r.ratio <= 4 and 1 <= r.amount_yi < 5 and not (0 <= r.turnover_rate_f < np.inf):
+        if a_amount_ok(r.ratio, r.amount_yi) and not (0 <= r.turnover_rate_f < np.inf):
             return "自由流通换手率缺失或无效"
         return "日线或复权数据不全"
     if r.passed_board_break:
         return f"炸板，完整封板线 {r.t_full_bars} 根"
-    if not 1.5 <= r.ratio <= 5:
+    if not 0 < r.ratio <= 5:
         return f"量比 {r.ratio:.2f} 超出范围"
     reasons = []
     if pd.notna(r.t_board_touch) and r.t_board_touch:
         reasons.append("触板")
     if r.ratio > 4:
         reasons.append(f"量比 {r.ratio:.2f}")
-    if not 1 <= r.amount_yi < 5:
-        reasons.append(f"成交额 {r.amount_yi:.2f} 亿")
+    if r.ratio <= 4 and not a_amount_ok(r.ratio, r.amount_yi):
+        reasons.append(f"成交额 {_amount(r.amount_yi)} 亿" + ("（低量比须低于 2 亿）" if r.ratio < 1.5 else ""))
     if r.turnover_rate_f >= A_FREE_TURNOVER_MAX:
         reasons.append(_free_turnover(r.turnover_rate_f))
-    if not r.support:
+    if r.ratio >= 1.5 and not r.support:
         reasons.append("刺破前收")
     return "，".join(reasons) or "未通过筛选"
 
@@ -142,22 +130,27 @@ def sections(target: str, future: list[str], rows: pd.DataFrame) -> tuple[list[s
     parts = [f"**{next_day} · {action}**\n命中 {len(plan)} 只　｜　A 隔夜 {len(a)} 只　｜　B 观察 {len(b)} 只"]
     if not a.empty:
         lines = ["**A 组　隔夜委托**　信号日收盘价上浮 1% 向下取分，不超过次日涨停价"]
+        if a.ratio.lt(1.5).any():
+            lines.append("量比低于 1.5 时，成交额须低于 2 亿，含不足 1 亿。两档共用 3 个名额。")
         for r in a.itertuples():
             lines.append(f"**{r.name}** {r.ts_code}　收 {r.t_close_raw:.2f}　"
                          f"**参考限价 {a_limit_price(r.t_close_raw):.2f} 元**\n"
-                         f"量比 {r.ratio:.2f} · 成交 {r.amount_yi:.2f} 亿 · {_free_turnover(r.turnover_rate_f)}")
+                         f"量比 {_ratio(r.ratio)} · 成交 {_amount(r.amount_yi)} 亿 · {_free_turnover(r.turnover_rate_f)}")
         if extra:
             lines.append(f"已按种子 {SEED} 从 {len(a) + extra} 只中抽取 3 只，其余不转 B 组。")
         lines.append("09:25 核对成交，申请撤销未成交部分，不等回落。09:30 起确认撤单结果。"
                      "撤单生效前若成交，按实际成交均价执行原卖出规则。")
         parts.append("\n".join(lines))
     if not b.empty:
-        lines = ["**B 组　09:25 核对开盘价**　低开 0.8%～4.5%，含两端"]
+        lines = ["**B 组　09:25 核对开盘价**　低开 0.8%～4.5%，含两端",
+                 f"信号日{B_EXCLUSION_RULE}。"]
         for r in b.itertuples():
             lo, hi = opening_range(r.t_close_raw)
             tag = "触板未炸" if r.t_board_touch else "未触板"
+            rate = (f" · {_free_turnover(r.turnover_rate_f)}"
+                    if r.ratio > B_RATIO_THRESHOLD else "")
             lines.append(f"**{r.name}** {r.ts_code}　开盘 **{lo}～{hi} 元**\n"
-                         f"收 {r.t_close_raw:.2f} · 量比 {r.ratio:.2f} · {tag}")
+                         f"收 {r.t_close_raw:.2f} · 量比 {_ratio(r.ratio)}{rate} · {tag}")
         lines.append("仅区间内有效，筛后最多 3 只，超额按种子 999 抽取。\n"
                      "限价取开盘价 × 1.01 向下取分与当日涨停价的较低值，未成交不追。")
         parts.append("\n".join(lines))

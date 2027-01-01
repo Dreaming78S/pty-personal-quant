@@ -3,10 +3,10 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from quant.research.shakeout_forward import (
+from quant.research.shakeout.forward import (
     BASE_EXIT, CURRENT, FUTURE, PAST, allocation, choose, screen, simulate, target,
 )
-from quant.research.shakeout_forward_checks import paired
+from quant.research.shakeout.forward_checks import paired
 
 
 def bars():

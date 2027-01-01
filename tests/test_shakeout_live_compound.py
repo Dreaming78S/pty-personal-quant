@@ -1,13 +1,11 @@
 """涨停洗盘实盘 A+B 共享资金复利回测的离线测试。"""
-import importlib.util
-from pathlib import Path
-
 import pandas as pd
 import pytest
 
 from quant.engine import shakeout_live as live
-from quant.research import shakeout_live_compound as lc
-from quant.research.shakeout_compound import Account
+from quant.research.shakeout import live as lc
+from quant.research.shakeout import live_compound
+from quant.research.shakeout.account import Account
 
 DATE = "20261225"
 DAYS = ["20261230", "20261231", "20260105", "20260106", "20260107", "20260108"]
@@ -40,14 +38,63 @@ def stock(i, **changes):
 
 
 def test_classify_matches_live_card(monkeypatch):
-    rows = pd.DataFrame([stock(i, volume=400) for i in range(6)] +
-                        [stock(i, amount=500000, volume=500) for i in range(6, 11)])
+    rows = pd.DataFrame(
+        [stock(i, volume=100, amount=50_000) for i in range(4)]
+        + [stock(i, volume=400) for i in range(4, 6)]
+        + [stock(i, amount=500_000, volume=500) for i in range(6, 11)]
+    )
     monkeypatch.setattr(live, "board_break_flags", no_break_flags)
     expected = live.classify(rows, DATE)
     actual = lc.classify_rows(rows, DATE, flags_fn=no_break_flags)
     assert actual.group.tolist() == expected.group.tolist()
     assert actual.group.value_counts().to_dict() == {"A": 3, "超额": 3, "B": 5}
     assert actual[actual.group == "B"].ts_code.tolist() == rows.ts_code[6:].tolist()
+    selected = sorted(lc.select_capped(range(6), DATE))
+    assert actual.index[actual.group.eq("A")].tolist() == selected
+    assert live.classify(rows.iloc[::-1], DATE).equals(expected)
+    orders, stats = lc.prepare_live_orders(rows.iloc[::-1], flags_fn=no_break_flags)
+    assert stats["a_pool"] == 6 and stats["a_selected"] == 3
+    assert orders.loc[orders.group.eq("A"), "ts_code"].tolist() == (
+        expected.loc[expected.group.eq("A"), "ts_code"].tolist()
+    )
+    assert orders.loc[orders.group.eq("A"), "buy_limit_raw"].tolist() == [10.30] * 3
+    parts, active, pending = live.sections(DATE, [], rows)
+    assert active and not pending
+    assert "A 隔夜 3 只" in parts[0] and "B 观察 5 只" in parts[0]
+    assert "从 6 只中抽取 3 只" in parts[1]
+    for item in expected.loc[expected.group.eq("A")].itertuples():
+        assert f"**{item.name}**" in parts[1]
+
+
+@pytest.mark.parametrize(("changes", "group"), [
+    ({"volume": 0, "amount": 50_000}, "排除"),
+    ({"volume": 0.01, "amount": 0.01}, "A"),
+    ({"volume": 149.99, "amount": 0}, "排除"),
+    ({"volume": 149.99, "amount": 199_999.99}, "A"),
+    ({"volume": 149.99, "amount": 200_000}, "排除"),
+    ({"volume": 150, "amount": 99_999.99}, "B"),
+    ({"volume": 150, "amount": 100_000}, "A"),
+    ({"volume": 150, "amount": 200_000}, "A"),
+    ({"volume": 400, "amount": 499_999.99}, "A"),
+    ({"volume": 400, "amount": 500_000}, "B"),
+    ({"volume": 400.01}, "B"),
+    ({"volume": 500}, "B"),
+    ({"volume": 500.01}, "排除"),
+    ({"volume": 100, "amount": 50_000, "turnover_rate_f": 22.9999}, "A"),
+    ({"volume": 100, "amount": 50_000, "turnover_rate_f": 23}, "排除"),
+    ({"volume": 100, "amount": 50_000, "t_low_raw": 9}, "A"),
+    ({"volume": 100, "amount": 50_000, "t_high_raw": 11, "t_close_raw": 11}, "排除"),
+    ({"volume": 100, "amount": 50_000, "t_up_limit": None}, "待核验"),
+    ({"volume": 100, "amount": None}, "待核验"),
+    ({"volume": 100, "amount": 50_000, "turnover_rate_f": None}, "待核验"),
+    ({"volume": 100, "amount": 200_000, "turnover_rate_f": None}, "排除"),
+    ({"volume": 100, "amount": None, "turnover_rate_f": 23}, "排除"),
+    ({"volume": 100, "amount": 50_000, "prev_volume": 0}, "待核验"),
+])
+def test_live_a_volume_and_amount_boundaries(changes, group):
+    rows = pd.DataFrame([stock(0, **changes)])
+    assert live.classify(rows, DATE).group.tolist() == [group]
+    assert lc.classify_rows(rows, DATE).group.tolist() == [group]
 
 
 def test_free_turnover_replaces_ordinary_rate_and_preserves_b_eligibility():
@@ -69,6 +116,35 @@ def test_free_turnover_replaces_ordinary_rate_and_preserves_b_eligibility():
         "000001.SZ": "A", "000002.SZ": "B", "000005.SZ": "B", "000007.SZ": "A",
     }
     assert orders.set_index("ts_code").loc["000001.SZ", "turnover_rate_f"] == 22.9999
+
+
+def test_b_combined_exclusion_precedes_board_check_and_draw():
+    rows = pd.DataFrame([
+        stock(1, volume=400, turnover_rate_f=30),
+        stock(2, volume=400.01, turnover_rate_f=30, turnover_rate=2, t_high_raw=11),
+        stock(3, volume=500, turnover_rate_f="29.9999", turnover_rate=40),
+        stock(4, volume=500, turnover_rate_f=30),
+        stock(5, volume=450, turnover_rate_f=None),
+        stock(6, volume=450, turnover_rate_f=-1),
+        stock(7, volume=450, turnover_rate_f=float("inf")),
+        stock(8, volume=450, turnover_rate_f=None, t_low_raw=9),
+        stock(9, volume=400, turnover_rate_f=None, amount=500000),
+        stock(10, volume=400, turnover_rate_f=22),
+    ])
+    expected = ["B", "排除", "B", "排除", "待核验", "待核验", "待核验", "排除", "B", "A"]
+    assert live.classify(rows, DATE).group.tolist() == expected
+    assert lc.classify_rows(rows, DATE).group.tolist() == expected
+
+    def flags(work, eligible, **kwargs):
+        assert work.loc[eligible, "ts_code"].tolist() == [
+            "000001.SZ", "000003.SZ", "000009.SZ", "000010.SZ"]
+        return no_break_flags(work, eligible, **kwargs)
+
+    orders, stats = lc.prepare_live_orders(rows, flags_fn=flags)
+    assert stats["pending"] == 3
+    assert stats["b_pool"] == stats["b_gap_passed"] == stats["b_selected"] == 3
+    assert orders.loc[orders.group.eq("B"), "ts_code"].tolist() == [
+        "000001.SZ", "000003.SZ", "000009.SZ"]
 
 
 def test_b_gap_inclusive_and_capped_by_seed():
@@ -138,7 +214,8 @@ def test_limit_order_reserves_at_limit_but_fills_at_open():
     prices = prices_for(["000001.SZ"], DAYS[:2], open_prices={("000001.SZ", DAYS[0]): 10.0},
                         close_prices={("000001.SZ", DAYS[0]): 10.0})
     daily, trades, skipped = lc.simulate_live(
-        DAYS[:2], pd.DataFrame([order("000001.SZ", limit=11.0)]), prices, free())
+        DAYS[:2], pd.DataFrame([order("000001.SZ", limit=11.0)]), prices,
+        free(capital=200_000.0, ratio=0.15))
     assert trades.股数.tolist() == [2700]  # 30000 / (11*100) 向下取整
     assert trades.成交价.tolist() == [10.0]
     assert trades.委托限价.tolist() == [11.0]
@@ -163,8 +240,8 @@ def test_a_uses_cash_before_b_even_if_b_sorts_first():
 
 def test_a_overnight_limit_uses_signal_close_and_does_not_wait_for_pullback():
     rows = pd.DataFrame([
-        stock(1, buy_date=DAYS[0], t1_open_raw=10.30),
-        stock(2, buy_date=DAYS[0], t1_open_raw=10.31),
+        stock(1, buy_date=DAYS[0], t1_open_raw=10.30, volume=100, amount=50_000),
+        stock(2, buy_date=DAYS[0], t1_open_raw=10.31, volume=100, amount=50_000),
     ])
     orders, stats = lc.prepare_live_orders(rows, flags_fn=no_break_flags)
     assert stats["a_selected"] == 2 and stats["b_selected"] == 0
@@ -263,7 +340,7 @@ def test_corporate_action_avoids_false_big_loss_on_mark_and_close():
         factors={(code, DAYS[0]): 1.0, (code, DAYS[1]): 2.0,
                  (code, DAYS[2]): 2.0, (code, DAYS[3]): 2.0})
     daily, trades, _ = lc.simulate_live(
-        DAYS[:4], pd.DataFrame([order(code)]), prices, free())
+        DAYS[:4], pd.DataFrame([order(code)]), prices, free(capital=200_000.0, ratio=0.15))
     assert daily.净资产.iloc[1] == pytest.approx(200000.0)
     assert daily.净资产.iloc[2] == pytest.approx(200000.0)
     assert trades.卖出方式.tolist() == ["T+4 收盘"]
@@ -337,15 +414,27 @@ def test_limit_down_and_suspension_defer_to_sellable_open():
 
 def test_empty_orders_preserves_capital_and_columns():
     daily, trades, skipped = lc.simulate_live(
-        DAYS[:3], pd.DataFrame(), pd.DataFrame(), Account())
+        DAYS[:3], pd.DataFrame(), pd.DataFrame(), Account(capital=200_000.0))
     assert daily.净资产.eq(200000.0).all()
     assert trades.empty and "净盈亏" in trades.columns
     assert skipped.empty and "原因" in skipped.columns
 
 
+def test_report_describes_both_a_volume_bands(capsys):
+    dates = DAYS[:1]
+    account = free()
+    daily, trades, skipped = lc.simulate_live(dates, pd.DataFrame(), pd.DataFrame(), account)
+    live_compound.render_report(live_compound.parse_args(["--no-report"]), account, dates, {},
+                                daily, trades, skipped, pd.DataFrame(), pd.DataFrame())
+    report = capsys.readouterr().out
+    assert "0 < 量比 < 1.5" in report and "含不足 1 亿" in report
+    assert "1.5 ≤ 量比 ≤ 4" in report and "[1,5) 亿" in report
+    assert "两档共用名额" in report and "每组每日最多 3 只" in report
+
+
 def test_write_charts_creates_all_figures(tmp_path):
-    from quant.research.shakeout_compound import yearly_summary
-    from quant.research.shakeout_live_charts import write_charts
+    from quant.research.shakeout.account import yearly_summary
+    from quant.research.shakeout.charts import write_charts
 
     prices = prices_for(["000001.SZ"], DAYS[:4])
     daily, trades, _ = lc.simulate_live(
@@ -418,15 +507,9 @@ def test_period_summary_empty_only_open_and_invalid_freq():
 
 
 def test_script_defaults():
-    spec = importlib.util.spec_from_file_location(
-        "live_compound_script",
-        Path(__file__).resolve().parents[1] / "tmp_scripts" / "limitup_shakeout_live_compound.py",
-    )
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    args = module.parse_args([])
+    args = live_compound.parse_args([])
     assert args.start == "20180101"
     assert args.capital == 200000.0
     assert args.ratio == 0.15
     assert args.big_loss == -0.05
-    assert module.parse_args(["--big-loss=-0.1"]).big_loss == -0.1
+    assert live_compound.parse_args(["--big-loss=-0.1"]).big_loss == -0.1

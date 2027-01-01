@@ -2,9 +2,9 @@
 import argparse
 
 from quant.data import db
-from quant.research.shakeout_diagnostics import report_tables
-from quant.research.shakeout_events import OUT, dataset, extract
-from quant.research.shakeout_search import choose
+
+from quant.research.shakeout.events import OUT, dataset, extract
+from quant.research.shakeout.search import choose
 
 
 def main():

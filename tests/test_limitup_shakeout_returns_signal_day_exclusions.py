@@ -1,16 +1,7 @@
-import importlib.util
-from pathlib import Path
-
 import pandas as pd
 import pytest
 
-ROOT = Path(__file__).resolve().parents[1]
-SPEC = importlib.util.spec_from_file_location(
-    "limitup_shakeout_returns_signal_days",
-    ROOT / "tmp_scripts" / "limitup_shakeout_returns.py",
-)
-MODULE = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(MODULE)
+from quant.research.shakeout import returns as MODULE
 
 
 def _samples() -> pd.DataFrame:

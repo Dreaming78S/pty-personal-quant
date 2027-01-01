@@ -1,4 +1,10 @@
-"""涨停洗盘复利回测。运行 uv run tmp_scripts/limitup_shakeout_compound.py --help。"""
+"""涨停洗盘复利回测。
+
+参数默认值来自 returns.py 顶部的 DEFAULT_*；可直接修改后运行：
+    uv run python src/quant/research/shakeout/compound.py
+或查看命令行参数：
+    uv run python -m quant.research.shakeout compound --help
+"""
 from datetime import datetime
 import json
 from math import isfinite
@@ -6,11 +12,8 @@ from pathlib import Path
 
 import pandas as pd
 
-if __package__:
-    from . import limitup_shakeout_returns as base
-else:
-    import limitup_shakeout_returns as base
-from quant.research.shakeout_compound import Account, simulate, yearly_summary
+from quant.research.shakeout import returns as base
+from quant.research.shakeout.account import Account, simulate, yearly_summary
 
 
 def load_inputs(args, tiers):
@@ -37,6 +40,7 @@ def load_inputs(args, tiers):
         delta_pct=args.delta, low_break_mode=args.low_break_mode,
         board_break_mode=args.board_break_mode, compute_reasons=False, sell_n=args.sell_n,
         board_cache_only=args.board_cache_only, board_report=args.generate_report,
+        board_window=args.board_window,
         volume_ratio_range=args.volume_ratio_range, amount_range=args.amount_range,
         turnover_range=args.turnover_range,
     )
@@ -98,6 +102,7 @@ def main(argv=None):
     lines = [
         f"涨停洗盘复利回测 {dates[0]} ~ {dates[-1]}",
         f"信号日炸板条件 {base.fmt_board_break_mode(args.board_break_mode)}",
+        f"炸板核验窗口 {base.fmt_board_window(args.board_window)}",
         f"初始资金 {account.capital:,.2f} 元，每笔 {account.ratio:.2%}，100 股一手",
         f"入选 {len(signals)} 笔，买入 {len(trades)} 笔，跳过 {len(skipped)} 笔，"
         f"平仓 {len(closed)} 笔，平仓胜率 {win}",
@@ -124,7 +129,8 @@ def main(argv=None):
         if not signals.empty:
             keys = ["信号日", "股票代码"]
             context = base.build_export_context(signals)[
-                ["hit_date", "ts_code", "t_board_touch", "t_board_break", "t_full_bars", "t_board_status"]
+                ["hit_date", "ts_code", "t_board_touch", "t_board_break", "t_full_bars",
+                 "t_board_window", "t_rolling_window", "t_board_status"]
             ].rename(columns={**base.CONTEXT_CN, "hit_date": keys[0], "ts_code": keys[1]})
             trades = trades.merge(context, on=keys, how="left", validate="many_to_one")
         for name, frame in (("daily", daily), ("trades", trades), ("skipped", skipped), ("yearly", yearly)):
@@ -154,4 +160,8 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
+    import os
+    from pathlib import Path
+
+    os.chdir(Path(__file__).resolve().parents[4])
     main()

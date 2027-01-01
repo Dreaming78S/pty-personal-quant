@@ -1,9 +1,9 @@
 import numpy as np
 import pandas as pd
 
-from quant.research.shakeout_diagnostics import volume_screen
-from quant.research.shakeout_events import FUTURE, PAST, features, outcomes
-from quant.research.shakeout_search import period, score_batch
+from quant.research.shakeout.diagnostics import volume_screen
+from quant.research.shakeout.events import FUTURE, PAST, features, outcomes
+from quant.research.shakeout.search import period, score_batch
 
 
 def market():

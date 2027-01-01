@@ -76,9 +76,11 @@ uv run quant notify          # 6. 飞书推送默认五张卡（可选）
 - `uv run quant notify` 默认发送五张卡。
   - **今日最终推荐**：列出 **沪深300、上证、深证、创业板、中证500、中证1000、科创50** 七个指数与 20 日均线的关系（↑/↓），然后按规则分层为「重点」「备选」，最多 10 只；纪律为 T+1 开盘买入、T+2 收盘卖出（最多 T+3），不随盘中小赚就跑。即使真实闸门未全开，也会把股票列出来作为观察清单，方便你综合判断。
   - **趋势跌停+涨停洗盘**：当日命中 `uptrend_limit_down` 和/或 `limit_up_shakeout` 的股票合并展示；同一股票命中两个策略时只列一行并附上两个策略标签，按命中策略数降序、成交额降序，绿色卡片头。
-  - **涨停洗盘明细**：单独列出当日 `limit_up_shakeout` 的全部命中股票（读取 `hit_limit_up_shakeout` 的策略信号，不含 `tmp_scripts` 回测的二次筛选），每行附信号日收盘价、行业、量比（信号日成交量/前一日成交量）和换手率，按量比从小到大排序；量比缺失的股票排在最后；最低价刺破昨收的股票行尾标记「⚠刺破昨收 x.xx%」（幅度为正才标，除权日按交易所除权后昨收口径），蓝绿色卡片头。
+  - **涨停洗盘明细**：单独列出当日 `limit_up_shakeout` 的全部命中股票（读取 `hit_limit_up_shakeout` 的策略信号，不含 `quant.research.shakeout` 回测的二次筛选），每行附信号日收盘价、行业、量比（信号日成交量/前一日成交量）和换手率，按量比从小到大排序；量比缺失的股票排在最后；最低价刺破昨收的股票行尾标记「⚠刺破昨收 x.xx%」（幅度为正才标，除权日按交易所除权后昨收口径），蓝绿色卡片头。
   - **多策略共振**：当日被 ≥2 个策略命中的股票（始终按全部已注册策略统计），按策略数降序、成交额降序，每行附命中策略，橙色卡片头。
   - **实盘计划·涨停洗盘**　先选 A 组隔夜名单，再列出 A 池以外的 B 组观察股和次日开盘价区间。B 组仅在开盘筛选后限制数量。触板股沿用回测五分钟核验，数据不足单列，不自动下单。无候选时也推送。使用 `uv run quant notify --live` 可单独补推。
+    - **大盘环境**随实盘卡展示信号日上证指数、中证1000、中证2000的涨跌幅，沪深主板上涨家数占比，以及中证1000含当日在内的近 20 个交易日日涨跌幅样本标准差（未年化）。主板按 00/60 开头、有成交量且涨跌幅有效的股票统计，平盘计入分母。指数以当日收盘价与昨收点位计算。缺数据时显示“暂无”，不替换为旧行情。
+    - 中证1000跌幅 ≥1%、主板上涨占比 <30% 时分别提示风险，两项同时满足且波动率 <2% 时提示组合风险。波动率 ≥2% 单独提示高波动。仅供观察，不改变交易计划、推荐闸门或推送数量。预览用 `uv run quant notify --live --dry-run`。
 - `uv run quant notify -s <策略名>` 切回单策略卡片模式：该策略卡 + 多策略共振卡；`-s all` 切回全策略模式：全部策略卡 + 多策略共振卡 + 5日复合共振卡。`--no-co` 会跳过共振类卡片；`-d` 指定交易日（默认最新）、`--dry-run` 只打印不发送
 - 附带的「5日复合共振（当日含 rise_shrink_pullback）」卡片：仅在 `-s all` 模式下跟随共振类卡片；当日命中 `rise_shrink_pullback`、且近 5 个交易日（含当日）命中过其他策略的股票，按其他策略数降序、成交额降序，行内列出策略名与命中日期（如 `rps_breakout(09-15、09-16)`），紫色卡片头
 - 命中表未追平目标日期时报错并提示先执行 `quant hits update`，不会把"未更新"误报成"无命中"；单张卡片发送失败不阻断其余卡片（网络类错误自动重试 2 次、间隔 1 秒），有失败时退出码为 1
@@ -86,7 +88,7 @@ uv run quant notify          # 6. 飞书推送默认五张卡（可选）
 
 ## 数据表
 
-- 行情：`daily`（日线）、`adj_factor`（复权因子）、`daily_basic`（每日指标，含 `limit_status` 涨跌停状态）、`suspend_d`（停牌）、`stk_limit`（涨跌停价）、`index_daily`（指数日线，覆盖沪深300、上证指数、深证成指、创业板指、中证500、中证1000、科创50、北证50 共 8 个宽基指数，按指数逐只区间抓取；推荐闸门默认使用其中 7 个，不含北证50）
+- 行情：`daily`（日线）、`adj_factor`（复权因子）、`daily_basic`（每日指标，含 `limit_status` 涨跌停状态）、`suspend_d`（停牌）、`stk_limit`（涨跌停价）、`index_daily`（指数日线，覆盖沪深300、上证指数、深证成指、创业板指、中证500、中证1000、中证2000、科创50、北证50 共 9 个宽基指数，按指数逐只区间抓取。推荐闸门默认使用其中 7 个，不含北证50、中证2000。中证2000 为实盘卡辅助行情，缺失时不阻断原有更新）
 - 参考：`stock_basic`（股票基础信息）、`trade_cal`（交易日历）、`namechange`（名称变更）
 - 新增：`stock_company`（上市公司基本信息）、`new_share`（IPO 新股列表）、`stk_holdertrade`（股东增减持，按公告日逐自然日抓取）
 - 派生：`limit_up_daily`（主板收盘涨停股）、`limit_down_daily`（主板收盘跌停股）、`limit_up_streak_daily`（主板连板梯队，2 连板及以上、超 10 板按 10 记），由 `quant limit update` 从行情推导
@@ -222,47 +224,69 @@ uv run python tmp_scripts/rebuild_data.py --skip-truncate    # 中断后不清�
 
 > 表删除后数据不可恢复，想留档先备份：`CREATE TABLE hit_<名称>_bak AS SELECT * FROM hit_<名称>;`
 
-## 涨停洗盘回测的炸板筛选
+## 涨停洗盘研究包（limit_up_shakeout）
 
-现金和复利脚本共用以下选项。每次运行按一套筛选条件处理，不自动合并 A、B 组。
-当前实盘 A/B 两组共享资金、每笔 15%、默认 2018 年起 20 万初始资金的复利回测用
-`tmp_scripts/limitup_shakeout_live_compound.py`（默认只读本地五分钟缓存，缺失按无法判定放弃；加 `--fetch-board` 才联网补取）。
-实盘卡和复利回测的 A 组均要求信号日自由流通换手率（`daily_basic.turnover_rate_f`）严格小于 23%，普通换手率不参与筛选。若该字段缺失且无法确定 A 组资格，暂不参与。B 组不限制换手率。
-复利回测报告会按年、季度、月（按买入日归属）汇总已平仓交易的胜率与大亏情况，大亏默认指单笔净收益率不高于 -5%，可用 `--big-loss` 调整阈值（如 `--big-loss -0.10` 表示 -10%）。
+`limit_up_shakeout`（涨停洗盘）的研究代码统一放在 `src/quant/research/shakeout/`，不再散落在 `tmp_scripts/`；`tmp_scripts/` 只保留每日更新与重建入口。
 
-| `--board-break-mode` | 信号日条件 |
-|---|---|
-| `no_break` | 未炸板，包括触板后没有完整封板线的股票 |
-| `break` | 只选炸板 |
-| `no_touch` | 只选日线未触及涨停价的股票，复现旧版未炸板条件 |
-| `any` | 不限，生成报告时核验五分钟线，未知样本保留并留空炸板标记 |
+- `returns.py`：公共数据加载、二次筛选与现金逐笔回测（其余研究工具复用它）
+- `compound.py`：单账户复利回测
+- `live_compound.py`：实盘 A/B 组共享资金复利回测
+- `live.py`：A/B 分组与实盘模拟规则（实盘卡与回测共用）
+- `board.py` / `hf.py`：信号日炸板五分钟核验与 Hugging Face 备用行情
+- `events.py` / `search.py` / `diagnostics.py` / `forward.py` / `forward_checks.py`：事件研究与稳健性复核
+- `exits.py` / `account.py` / `charts.py`：止盈分档、账户模型与图表
+- `tools/`：专项分析、网格搜索与组合研究工具
 
-炸板须同时满足日内触及交易所涨停价、至少一根有成交量的固定五分钟线开高低收全为涨停价、日线收盘低于涨停价。
-例如 09:33 上板、09:39 打开，若相邻两根线都包含板下成交且全天没有其他完整封板线，就算触板未炸板。
+统一入口为 `uv run python -m quant.research.shakeout <子命令>`，运行 `--help` 可查看全部子命令：
 
 ```powershell
-uv run tmp_scripts/limitup_shakeout_returns.py --board-break-mode no_break --report
-uv run tmp_scripts/limitup_shakeout_compound.py --board-break-mode no_touch --report
-uv run tmp_scripts/limitup_shakeout_live_compound.py
-uv run tmp_scripts/limitup_shakeout_returns.py --board-break-mode any --report
+uv run python -m quant.research.shakeout --help
+uv run python -m quant.research.shakeout returns --board-break-mode touch --report
+uv run python -m quant.research.shakeout compound --board-break-mode no_touch --report
+uv run python -m quant.research.shakeout live
+uv run python -m quant.research.shakeout returns --board-break-mode any --report
 ```
 
-现金和复利回测只核验通过其他条件的触板回落样本。默认模式取脚本的 `DEFAULT_BOARD_BREAK_MODE`。
+现金和复利回测共用以下选项。每次运行按一套筛选条件处理，不自动合并 A、B 组。
+当前实盘 A/B 两组共享资金、每笔 15%、默认 2018 年起 20 万初始资金的复利回测用
+`live` 子命令（默认只读本地五分钟缓存，缺失按无法判定放弃；加 `--fetch-board` 才联网补取）。
+实盘卡和 `live` 的 A 组只选未触板股票。0 < 量比 < 1.5 时要求 0 < 成交额 < 2 亿（含不足 1 亿），1.5 ≤ 量比 ≤ 4 时要求 1 亿 ≤ 成交额 < 5 亿。两档合并抽签，每日最多 3 只，隔夜限价按收盘价上浮 1% 向下取分，不超过次日涨停价。量比低于 1.5 不转 B 组。
+实盘卡和 `live` 复利回测使用信号日自由流通换手率（`daily_basic.turnover_rate_f`），普通换手率不参与筛选。A 组要求严格小于 23%。B 组量比范围为 [1.5, 5]，**量比 > 4 且自由流通换手率 ≥ 30% 时排除**，不进入次日观察或抽签。量比恰好 4 时不触发这条规则。若自由流通换手率缺失或无效，导致无法确认 A 组资格或无法核验量比大于 4 的 B 组候选，列为待核验，暂不参与。
+复利回测报告会按年、季度、月（按买入日归属）汇总已平仓交易的胜率与大亏情况，大亏默认指单笔净收益率不高于 -5%，可用 `--big-loss` 调整阈值（如 `--big-loss -0.10` 表示 -10%）。
+现金回测（`returns`）会输出全部/按年/按季度/按月的盈亏比与大亏率，大亏默认指单笔净收益率不高于 -8%，可在 `returns.py` 顶部修改 `DEFAULT_BIG_LOSS_PCT`（或用 `--big-loss-pct 8` 覆盖）；生成报告时同时写入 `report.md` 与 `cash_period_stats.csv`。
+
+| `--board-break-mode` | 信号日条件（可多选，默认值见 `returns.DEFAULT_BOARD_BREAK_MODE`） |
+|---|---|
+| `break` | 收盘未封，存在完整五分钟封板窗口，开高低收全为涨停价且五分钟合计成交量大于零 |
+| `touch` | 触板且收盘未封，已核验不存在符合所选口径的五分钟封板窗口 |
+| `no_touch` | 不触板：最高价低于涨停价 |
+| `any` | 不限 |
+
+`break`、`touch`、`no_touch` 两两不相交；可用 `--board-break-mode break touch` 或逗号分隔多选（`any` 不能与其他条件混选）。无法核验五分钟线的触板样本不归入 `break`/`touch`，仅在 `any` 下保留。
+现金回测 `returns` 和普通复利回测 `compound` 默认使用 `--board-window rolling`，以一分钟为步长，上午和下午分开检查。比如 09:37 封板、09:43 打开，若结束于 09:38 至 09:42 的五根一分钟线全部在涨停价且合计有成交，就能识别 09:37～09:42 的封板。分钟线无法证明逐秒封单，也可能漏掉起止都在分钟内部、凑不满五根完整分钟线的封板。
+用 `--board-window fixed` 复现原固定五分钟口径。实盘卡与 A+B 实盘回测仍用固定窗口。
+
+现金和复利回测只核验通过其他条件的触板回落样本。完整固定封板线可直接确认炸板。若固定线未封满，同一半日内相邻两根均触板，或首根可能受集合竞价影响，滚动模式会再读一分钟线。需要复核但缺数据或核验失败时标为未知。
 优先用 BaoStock 不复权五分钟线，缺失或核验失败时，使用
 [Hugging Face 公开快照](https://huggingface.co/datasets/neigezhu/china-a-share-1min-ohlcv) 的一分钟线补判。
-一分钟线须覆盖 09:31～11:30、13:01～15:00 共 240 个结束时点，若单列 09:30 则并入首根。
-按固定五分钟区间合并，不跨午休。逐笔的“信号日炸板核验”标注 Hugging Face 来源。快照可能缺少近期行情，实盘推送仍只用 BaoStock。
+一分钟线须覆盖 09:31～11:30、13:01～15:00 共 240 个结束时点。单列的 09:30 集合竞价用于日线核对和合成首根固定线，不单独计作滚动窗口的一分钟。
+逐笔表保留固定线根数，另列“信号日炸板判定口径”和“滚动复核首个封板时段”。固定线数为零时也可能滚动炸板，以“信号日是否炸板”为准。快照可能缺少近期行情，实盘推送仍只用 BaoStock。
 
-两种行情按股票和日期分别缓存到 `data_cache/shakeout_5m/` 和 `data_cache/shakeout_hf_1m/`，支持 `QUANT_CACHE_DIR`。
-已有备用缓存时可直接复核，`--board-cache-only` 禁止两种分钟行情联网补取，日线和命中仍从 MySQL 读取。
+BaoStock 和 Hugging Face 行情按股票和日期分别缓存到 `data_cache/shakeout_5m/` 和 `data_cache/shakeout_hf_1m/`，支持 `QUANT_CACHE_DIR`。
+滚动复核缺少 HF 文件时，也可读取本地 `data_cache/shakeout_tdx_1m/YYYY/代码.市场_YYYYMMDD.csv`。通达信缓存沿用 HF 的不复权分钟字段和时间校验，额外标记 `source=tdx_transactions` 的文件在报告中显示为“通达信分笔合成”。`--fetch-board` 不会自动下载通达信行情。
+已有备用缓存时可直接复核，`--board-cache-only` 禁止分钟行情联网补取，日线和命中仍从 MySQL 读取。
+默认是否只读缓存由 `returns.DEFAULT_BOARD_CACHE_ONLY` 控制。首次复核可用
+`uv run python -m quant.research.shakeout returns --board-break-mode touch --fetch-board --report` 允许联网补取并缓存。后续调参可改用 `--board-cache-only`。
+日线精确取数最多同时查询 3 批（`returns.PRICE_QUERY_WORKERS`）。BaoStock 保持单会话顺序查询，
+仅备用 HF 补取最多并行 4 条（`board.HF_WORKERS`）。本地标准格式缓存直接核验，其他格式沿用原解析流程。
 五分钟线须覆盖全部 48 个时段，开盘、最高、收盘须与日线一致。仅最低价不同会在逐笔表标注，刺破判断仍用项目日线。
-无法判定的记录不进入 `break` 和 `no_break`。比较不同口径时请一并检查报告中的缺失数量。
+无法判定的记录不进入 `break`、`touch`、`no_touch`，仅 `any` 保留。比较不同口径时请一并检查报告中的缺失数量。
 旧版逐笔表没有五分钟核验列，只能按原来的触板口径解读。该筛选不改变策略命中表，无需重建。
 
 ## 输出位置
 
 - `outputs/select/<日期>_<策略>.csv`：`quant select` 选股结果
-- `outputs/limitup_shakeout_*_<时间戳>/`：`tmp_scripts/limitup_shakeout_*.py` 研究脚本生成的报告、CSV 与图
+- `outputs/limitup_shakeout_*_<时间戳>/`：`quant.research.shakeout` 研究工具生成的报告、CSV 与图
 - Parquet 缓存 `data_cache/`、日志 `logs/`、报告 `outputs/` 均已 gitignore；`tmp_scripts/` 已纳入版本管理
 
 ## 测试

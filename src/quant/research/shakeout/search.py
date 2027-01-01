@@ -4,7 +4,7 @@ from itertools import combinations
 import numpy as np
 import pandas as pd
 
-from quant.research.shakeout_events import OUT
+from .events import OUT
 
 # 只用训练期量级设计粗网格。缺值不满足该条件，不影响其他候选。
 GRID = {

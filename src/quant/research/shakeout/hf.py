@@ -138,7 +138,8 @@ def cache_minutes(raw: pd.DataFrame, code: str, date: str) -> pd.DataFrame:
     return frame
 
 
-def five_minute_bars(code: str, date: str, *, cache_only: bool) -> pd.DataFrame:
+def minute_bars(code: str, date: str, *, cache_only: bool) -> pd.DataFrame:
+    """返回完整的原始一分钟时段，保留可能单列的 09:30 集合竞价。"""
     path = cache_path(code, date)
     try:
         raw = pd.read_csv(path, dtype={"symbol": str, "exchange": str})
@@ -152,6 +153,11 @@ def five_minute_bars(code: str, date: str, *, cache_only: bool) -> pd.DataFrame:
             minutes = cache_minutes(_download(code, date), code, date)
         except pa.ArrowException as err:
             raise ValueError("分钟文件无法解析") from err
+    return minutes
+
+
+def five_minute_bars(code: str, date: str, *, cache_only: bool) -> pd.DataFrame:
+    minutes = minute_bars(code, date, cache_only=cache_only)
     # 09:30 若单列则并入第一根，保留真实开盘价。其余按结束时间向上取整，午休断开。
     end = minutes.timestamp.dt.ceil("5min")
     end = end.clip(lower=pd.Timestamp(date) + pd.Timedelta("9h35min"))

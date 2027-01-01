@@ -7,18 +7,24 @@ B 组 T+1 开盘后按低开缺口筛选并抽签；两组共享账户现金，�
 from __future__ import annotations
 
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
+import logging
 from math import isfinite
 import zlib
 
 import numpy as np
 import pandas as pd
 
-from quant.research.shakeout_board import board_break_flags
-from quant.research.shakeout_compound import Account, LOT
+from .board import board_break_flags
+from .account import Account, LOT
 
 SEED = 999
 MAX_PER_GROUP = 3
 A_FREE_TURNOVER_MAX = 23  # T 日 daily_basic.turnover_rate_f，单位为百分点，上限不含
+B_RATIO_THRESHOLD = 4  # 严格大于此值时，B 组才要求自由流通换手率低于上限
+B_FREE_TURNOVER_MAX = 30
+B_EXCLUSION_RULE = (
+    f"量比 > {B_RATIO_THRESHOLD} 且自由流通换手率 ≥ {B_FREE_TURNOVER_MAX}% 时排除"
+)
 TARGET = 0.041
 B_GAP_LOW = -0.045
 B_GAP_HIGH = -0.008
@@ -54,16 +60,26 @@ def select_capped(index, date: str, seed: int = SEED, limit: int = MAX_PER_GROUP
     return np.random.default_rng(_seed(date, seed)).choice(arr, limit, replace=False)
 
 
-def a_pool_masks(work: pd.DataFrame, basic: pd.Series) -> tuple[pd.Series, pd.Series]:
+def a_amount_ok(ratio, amount_yi):
+    """按未舍入的量比匹配成交额档位，供分组和实盘卡逐行解释共用。"""
+    low = (ratio > 0) & (ratio < 1.5) & (amount_yi > 0) & (amount_yi < 2)
+    regular = (ratio >= 1.5) & (ratio <= 4) & (amount_yi >= 1) & (amount_yi < 5)
+    return low | regular
+
+
+def a_pool_masks(work: pd.DataFrame) -> tuple[pd.Series, pd.Series]:
     """实盘卡和复利回测共用。返回 A 组资格及因数据不足无法确认资格的掩码。"""
-    eligible = basic & work.ratio.le(4) & work.t_board_touch.eq(False).fillna(False)
-    amount_ok = work.amount_yi.ge(1) & work.amount_yi.lt(5)
+    eligible = work.t_close_raw.gt(0) & work.ratio.gt(0) & work.ratio.le(4)
+    untouched = work.t_board_touch.eq(False).fillna(False)
+    amount_ok = a_amount_ok(work.ratio, work.amount_yi)
     rate = work.turnover_rate_f
     known = rate.ge(0) & np.isfinite(rate)
     turn_ok = known & rate.lt(A_FREE_TURNOVER_MAX)
     # 已因其他条件确定不属于 A 的，仍可按 B 组规则观察。
-    missing = eligible & ((work.amount_yi.isna() & (turn_ok | ~known)) | (amount_ok & ~known))
-    return eligible & amount_ok & turn_ok, missing
+    passed = eligible & untouched & amount_ok & turn_ok
+    possible = (eligible & (untouched | work.t_board_touch.isna())
+                & (amount_ok | work.amount_yi.isna()) & (turn_ok | ~known))
+    return passed, possible & ~passed
 
 
 def classify_rows(
@@ -75,7 +91,7 @@ def classify_rows(
     hf_fallback: bool = True,
     seed: int = SEED,
 ) -> pd.DataFrame:
-    """复现 ``quant.engine.shakeout_live.classify`` 的 T 日分组。
+    """实盘卡与 A+B 复利回测共用的 T 日分组。
 
     ``group``：A=已抽取的 A 组；超额=A 池中落选；B=B 池（缺口筛选前）；
     待核验=数据不足；排除=不合格。A 池中落选不会进入 B 池。
@@ -92,18 +108,26 @@ def classify_rows(
     work["amount_yi"] = work.amount / 100000
     work["support"] = (work.t_low_raw * work.factor >= work.prev_close * work.prev_factor)
     work["support_known"] = work[["t_low_raw", "factor", "prev_close", "prev_factor"]].gt(0).all(axis=1)
-    basic = work.ratio.between(1.5, 5) & work.t_close_raw.gt(0)
-    check = basic & work.support_known & work.support
+    # 低量比仅扩展 A 组，不参与 B 组分钟核验或次日缺口筛选。
+    b_basic = work.ratio.between(1.5, 5) & work.t_close_raw.gt(0)
+    # 先按原始值判定联合条件。只有量比在 (4, 5] 的 B 候选依赖该字段。
+    rate = work.turnover_rate_f
+    needs_rate = b_basic & work.ratio.gt(B_RATIO_THRESHOLD)
+    valid_rate = rate.ge(0) & np.isfinite(rate)
+    work["b_excluded"] = needs_rate & valid_rate & rate.ge(B_FREE_TURNOVER_MAX)
+    missing_b = needs_rate & ~valid_rate & work.support
+    check = b_basic & work.support_known & work.support & ~work.b_excluded & ~missing_b
     try:
         flags = flags_fn(work, eligible=check, cache_only=cache_only, hf_fallback=hf_fallback)
     except (RuntimeError, OSError):
         # 外部行情断连时只使用已经核验的缓存，未知样本不纳入。
+        logging.getLogger(__name__).exception("五分钟行情补取失败，仅使用已核验的缓存")
         flags = flags_fn(work, eligible=check, cache_only=True, hf_fallback=hf_fallback)
     work = work.join(flags)
-    a_pool, missing_a = a_pool_masks(work, basic)
+    a_pool, missing_a = a_pool_masks(work)
     b_pool = check & ~a_pool & ~missing_a & work.passed_board_intact
-    unknown = (work.ratio.isna() | ~work.t_close_raw.gt(0) | missing_a
-               | (basic & ~a_pool & ~work.support_known)
+    unknown = (work.ratio.isna() | ~work.t_close_raw.gt(0) | missing_a | missing_b
+               | (b_basic & ~a_pool & ~work.b_excluded & ~work.support_known)
                | (check & ~flags.passed_board_break & ~flags.passed_board_intact))
     work["group"] = "排除"
     work.loc[unknown, "group"] = "待核验"

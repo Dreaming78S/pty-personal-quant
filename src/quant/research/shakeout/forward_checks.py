@@ -4,11 +4,11 @@ from itertools import product
 import numpy as np
 import pandas as pd
 
-from quant.research.shakeout_forward import (
+from .forward import (
     BASE_EXIT, CURRENT, PREVIOUS, NARROW, EXITS, YEARS, PAST, FUTURE, allocation,
     screen, simulate, summary, save, filters, core_pool,
 )
-from quant.research.shakeout_diagnostics import resolve_long_halts
+from .diagnostics import resolve_long_halts
 
 
 def account(f, a, mask, r, start, resumed):

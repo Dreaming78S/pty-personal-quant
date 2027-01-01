@@ -7,7 +7,7 @@
 4. 最长持有到 T+N：N = 2 / 3 / 4 / 5；
 5. T 日量比下限：1.5 / 2.0。
 
-固定条件（与 limitup_shakeout_returns.py 默认口径一致）：
+固定条件（与 returns.py 默认口径一致）：
 - T 日高开：raw_open(T) / raw_pre_close(T) - 1 ∈ [0%, 11%]；
 - T 日收盘涨跌：raw_close(T) / raw_pre_close(T) - 1 ∈ [0%, 11%]；
 - 近 N 日涨幅：不限；
@@ -24,9 +24,9 @@
 - grid_run_meta.json：运行参数与数据规模。
 
 用法：
-    uv run python tmp_scripts/limitup_shakeout_param_grid.py
-    uv run python tmp_scripts/limitup_shakeout_param_grid.py --start 2018-01-01 --end latest
-    uv run python tmp_scripts/limitup_shakeout_param_grid.py --output-dir outputs/my_grid
+    uv run python -m quant.research.shakeout param-grid
+    uv run python -m quant.research.shakeout param-grid --start 2018-01-01 --end latest
+    uv run python -m quant.research.shakeout param-grid --output-dir outputs/my_grid
 """
 
 from __future__ import annotations
@@ -44,13 +44,8 @@ import numpy as np
 import pandas as pd
 import pymysql
 
-ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT / "src"))
-sys.path.insert(0, str(ROOT / "tmp_scripts"))
-os.chdir(ROOT)
-
-import limitup_shakeout_returns as cash  # noqa: E402
-from quant.data import db  # noqa: E402
+from quant.data import db
+from quant.research.shakeout import returns as cash
 
 # ==============================================================================
 # 固定条件与搜索网格

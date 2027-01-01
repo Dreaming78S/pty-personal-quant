@@ -7,7 +7,7 @@
    划分，支持全区间、高开/低开分区、低开嵌套区间。
 3. 是否要求 T 日最低价支撑：后复权 `low(T) >= close(T-1)`，True / False。
 
-固定条件（与 limitup_shakeout_returns.py 默认口径一致）：
+固定条件（与 returns.py 默认口径一致）：
 - T 日高开：`raw_open(T) / raw_pre_close(T) - 1 ∈ [0%, 11%]`
 - T 日收盘涨跌幅：`raw_close(T) / raw_pre_close(T) - 1 ∈ [0%, 11%]`
 - 近 N 日涨幅：默认不限
@@ -26,11 +26,11 @@
 - `run_meta.json` / `report.md`
 
 用法：
-    uv run python tmp_scripts/limitup_shakeout_cash_grid_search.py
-    uv run python tmp_scripts/limitup_shakeout_cash_grid_search.py --start 2024-01-01 --end latest
-    uv run python tmp_scripts/limitup_shakeout_cash_grid_search.py --no-report
-    uv run python tmp_scripts/limitup_shakeout_cash_grid_search.py --min-samples 100
-    uv run python tmp_scripts/limitup_shakeout_cash_grid_search.py --top-trades 30
+    uv run python -m quant.research.shakeout cash-grid
+    uv run python -m quant.research.shakeout cash-grid --start 2024-01-01 --end latest
+    uv run python -m quant.research.shakeout cash-grid --no-report
+    uv run python -m quant.research.shakeout cash-grid --min-samples 100
+    uv run python -m quant.research.shakeout cash-grid --top-trades 30
 
 注意：本脚本是样本内网格搜索。组合数量很大，排名靠前的组合存在过拟合/多重检验风险；
 应优先看分档族主效应、低开区间主效应和年度稳定性，而不是只看单个最优组合。
@@ -49,14 +49,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-ROOT = Path(__file__).resolve().parent.parent
-TMP_DIR = Path(__file__).resolve().parent
-sys.path.insert(0, str(ROOT / "src"))
-sys.path.insert(0, str(TMP_DIR))
-os.chdir(ROOT)
-
-from quant.data import db  # noqa: E402
-from quant.research.exit_tiers import (  # noqa: E402
+from quant.data import db
+from quant.research.shakeout.exits import (
     DEFAULT_EXIT_TIERS,
     format_tiers_summary,
     tier_labels,
@@ -66,10 +60,10 @@ from quant.research.exit_tiers import (  # noqa: E402
 )
 
 # 合并后的模块同时保留原 cash / filtered 两套函数名，这里统一用 cash 别名
-import limitup_shakeout_returns as cash  # noqa: E402
+from quant.research.shakeout import returns as cash
 
 # ==============================================================================
-# 固定筛选参数（与 limitup_shakeout_returns.py 的默认口径一致）
+# 固定筛选参数（与 returns.py 的默认口径一致）
 DEFAULT_START = "20181101"
 DEFAULT_END = "latest"
 DEFAULT_GAP = (0.00, 0.11)

@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 """limit_up_shakeout 二次筛选样本：固定每日投入的滚动组合收益。
 
-与 limitup_shakeout_returns.py 的区别
+与 returns.py 的区别
 ------------------------------------
 原脚本：每个命中样本独立投入 10 万元，逐笔统计现金盈亏，样本之间互不影响。
 本脚本：账户初始资金 20 万元（可调），每个有二次筛选信号的买入日固定投入
@@ -20,7 +20,7 @@
 借款利率默认 0（可调）。
 
 筛选条件、买入价、动态止盈分档、跌停顺延等规则完全复用
-limitup_shakeout_returns.py（不修改原脚本），本脚本只替换资金分配与组合记账：
+returns.py（不修改原脚本），本脚本只替换资金分配与组合记账：
 - 每个有信号的买入日固定投入 `--daily-invest`（缺省 `初始资金 × --deploy-ratio`，
   默认 10 万元），等额拆分给当日所有信号；
 - 每份预算按 100 股整手向下取整，买不满 1 手的信号跳过，余额留在现金；
@@ -29,13 +29,13 @@ limitup_shakeout_returns.py（不修改原脚本），本脚本只替换资金�
 
 用法
 ----
-    uv run python tmp_scripts/limitup_shakeout_capital_cycle.py
-    uv run python tmp_scripts/limitup_shakeout_capital_cycle.py --report
-    uv run python tmp_scripts/limitup_shakeout_capital_cycle.py --capital 300000 --report
-    uv run python tmp_scripts/limitup_shakeout_capital_cycle.py --capital 200000 --daily-invest 100000 --report
-    uv run python tmp_scripts/limitup_shakeout_capital_cycle.py --capital 200000 --deploy-ratio 0.5 --borrow-rate 0.08 --report
-    uv run python tmp_scripts/limitup_shakeout_capital_cycle.py --start 2024-01-01 --end latest --report
-    uv run python tmp_scripts/limitup_shakeout_capital_cycle.py --entry-gap -0.06 -0.01 -0.09 -0.08 --delta 1.5 --report
+    uv run python -m quant.research.shakeout capital-cycle
+    uv run python -m quant.research.shakeout capital-cycle --report
+    uv run python -m quant.research.shakeout capital-cycle --capital 300000 --report
+    uv run python -m quant.research.shakeout capital-cycle --capital 200000 --daily-invest 100000 --report
+    uv run python -m quant.research.shakeout capital-cycle --capital 200000 --deploy-ratio 0.5 --borrow-rate 0.08 --report
+    uv run python -m quant.research.shakeout capital-cycle --start 2024-01-01 --end latest --report
+    uv run python -m quant.research.shakeout capital-cycle --entry-gap -0.06 -0.01 -0.09 -0.08 --delta 1.5 --report
 
 输出（--report）
 ---------------
@@ -63,13 +63,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-ROOT = Path(__file__).resolve().parent.parent
-TMP_DIR = Path(__file__).resolve().parent
-sys.path.insert(0, str(ROOT / "src"))
-sys.path.insert(0, str(TMP_DIR))
-os.chdir(ROOT)
-
-import limitup_shakeout_returns as cash  # noqa: E402
+from quant.research.shakeout import returns as cash
 
 # ==============================================================================
 # 统一默认参数
@@ -1299,7 +1293,7 @@ def build_report(
             "",
             "## 口径说明",
             "",
-            "- 本脚本不修改 `limitup_shakeout_returns.py`；筛选条件、买入价、"
+            "- 本脚本不修改 `returns.py`；筛选条件、买入价、"
             "动态止盈分档、跌停顺延、费用口径均复用原脚本。",
             "- 每个有信号的买入日固定投入 `--daily-invest`"
             "（缺省为 `--capital × --deploy-ratio`，默认 20 万 × 50% = 10 万），"

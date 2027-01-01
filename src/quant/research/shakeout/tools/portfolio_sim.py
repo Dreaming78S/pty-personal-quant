@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 """300,000 元账户的组合级约束回测。
 
-输入：limitup_shakeout_returns.py 生成的 cash_trades.csv（逐笔 100,000 元口径）。
+输入：returns.py 生成的 cash_trades.csv（逐笔 100,000 元口径）。
 约束：每笔 100,000 元，最多同时持有 floor(资金 / 100,000) 笔，无杠杆。
 
 模拟内容：
@@ -23,8 +23,8 @@
 - oracle：按最终净收益率排序（事后最优，不可执行，只作上限参考）
 
 用法：
-    uv run python tmp_scripts/limitup_shakeout_portfolio_sim.py
-    uv run python tmp_scripts/limitup_shakeout_portfolio_sim.py `
+    uv run python -m quant.research.shakeout portfolio-sim
+    uv run python -m quant.research.shakeout portfolio-sim `
       --trades outputs/limitup_shakeout_entry_union_20181101_20261101/cash_trades.csv `
       --capital 300000 --position 100000
 """
@@ -47,15 +47,10 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
-ROOT = Path(__file__).resolve().parent.parent
-TMP_DIR = Path(__file__).resolve().parent
-sys.path.insert(0, str(ROOT / "src"))
-sys.path.insert(0, str(TMP_DIR))
-os.chdir(ROOT)
+from quant.data import db
+from quant.research.shakeout import PROJECT_ROOT as ROOT
 
-from quant.data import db  # noqa: E402
-
-import limitup_shakeout_returns as cash  # noqa: E402
+from quant.research.shakeout import returns as cash
 
 DEFAULT_TRADES = "outputs/limitup_shakeout_entry_union_20181101_20261101/cash_trades.csv"
 DEFAULT_CAPITAL = 300_000.0

@@ -2,7 +2,7 @@
 """分析 limit_up_shakeout 的 cash_trades.csv，重点解释净收益率。
 
 用法：
-    uv run python tmp_scripts/analyze_limitup_shakeout_cash_trades.py \
+    uv run python -m quant.research.shakeout analyze-cash-trades \
         outputs/limitup_shakeout_returns_20261107_000812/cash_trades.csv
 
 默认在 CSV 同级目录生成：

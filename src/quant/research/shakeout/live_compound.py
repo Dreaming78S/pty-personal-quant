@@ -2,17 +2,20 @@
 
 规则见仓库根目录《当前实盘策略.md》：
 - 初始资金 20 万元，每笔预算 = 前一交易日收盘总资产 × 15%；
-- A 组隔夜：量比 1.5~4、成交额 [1,5) 亿、自由流通换手率 <23%、未触板，收盘价上浮 1% 限价；
-- B 组观察：A 池外，量比 1.5~5、未刺破前收、未炸板、T+1 低开 0.8%~4.5%；
+- A 组隔夜，两档合计最多 3 只，均须未触板、自由流通换手率 <23%，收盘价上浮 1% 限价。
+  0 < 量比 < 1.5 时 0 < 成交额 < 2 亿（含不足 1 亿），1.5 ≤ 量比 ≤ 4 时成交额 [1,5) 亿。
+- B 组观察：A 池外，量比 1.5~5、未刺破前收、未炸板、T+1 低开 0.8%~4.5%。
+  信号日量比 >4 且自由流通换手率 ≥30% 时排除。
 - 每组每日最多 3 只（种子 999 固定随机抽取），先 A 后 B，共享现金；
 - 止盈 +4.1%（按实际买入价向上取到分），T+2~T+4 执行，T+4 尾盘卖出；
   跌停或停牌顺延，下一可交易日开盘继续尝试卖出。
 
 用法：
-    uv run tmp_scripts/limitup_shakeout_live_compound.py
-    uv run tmp_scripts/limitup_shakeout_live_compound.py --fetch-board
-    uv run tmp_scripts/limitup_shakeout_live_compound.py --start 2024-01-01 --end latest
-    uv run tmp_scripts/limitup_shakeout_live_compound.py --capital 200000 --ratio 0.15
+    uv run python -m quant.research.shakeout live
+    uv run python -m quant.research.shakeout live --fetch-board
+    uv run python -m quant.research.shakeout live --start 2024-01-01 --end latest
+    uv run python -m quant.research.shakeout live --capital 200000 --ratio 0.15
+    uv run python src/quant/research/shakeout/live_compound.py  # 直接运行本文件
 """
 from __future__ import annotations
 
@@ -27,16 +30,10 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-ROOT = Path(__file__).resolve().parent.parent
-TMP_DIR = Path(__file__).resolve().parent
-sys.path.insert(0, str(ROOT / "src"))
-sys.path.insert(0, str(TMP_DIR))
-os.chdir(ROOT)
-
-import limitup_shakeout_returns as base  # noqa: E402
-from quant.research import shakeout_live_compound as lc  # noqa: E402
-from quant.research.shakeout_compound import Account, yearly_summary  # noqa: E402
-from quant.research.shakeout_live_charts import write_charts  # noqa: E402
+from quant.research.shakeout import live as lc
+from quant.research.shakeout import returns as base
+from quant.research.shakeout.account import Account, yearly_summary
+from quant.research.shakeout.charts import write_charts
 
 DEFAULT_START = "20180101"
 DEFAULT_END = "latest"
@@ -46,7 +43,7 @@ DEFAULT_RATIO = 0.15
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="涨停洗盘实盘策略复利回测（A/B 两组共享资金，默认 20 万、每笔 15%、2018 起）"
+        description="涨停洗盘实盘策略复利回测（A/B 两组共享资金，默认 20 万、每笔 15%%、2018 起）"
     )
     parser.add_argument("--start", default=DEFAULT_START,
                         help=f"命中日起始，默认 {DEFAULT_START}")
@@ -71,7 +68,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--big-loss", type=float, default=lc.BIG_LOSS_THRESHOLD,
                         help=("大亏阈值：已平仓单笔净收益率 <= 该值计入大亏，"
                               f"默认 {lc.BIG_LOSS_THRESHOLD:g}"
-                              f"（{lc.BIG_LOSS_THRESHOLD:.0%}）"))
+                              f"（{lc.BIG_LOSS_THRESHOLD:.0%}）").replace("%", "%%"))
     board = parser.add_mutually_exclusive_group()
     board.add_argument("--fetch-board", dest="fetch_board", action="store_true", default=False,
                        help="缺失五分钟线时联网补取 BaoStock/Hugging Face（默认只读本地缓存）")
@@ -252,8 +249,9 @@ def render_report(args, account, dates, stats, daily, trades, skipped, yearly, g
         big_line = f"大亏口径：已平仓单笔净收益率 ≤ {big_loss:.2%}，无平仓"
     lines = [
         f"涨停洗盘实盘策略（A+B 共享资金）复利回测 {dates[0]} ~ {dates[-1]}",
-        f"A 组隔夜：量比 1.5~4、成交额 [1,5) 亿、自由流通换手率 <{lc.A_FREE_TURNOVER_MAX}%、未触板，收盘价上浮 1% 限价；",
-        "B 组观察：A 池外，量比 1.5~5、未刺破前收、未炸板、T+1 低开 0.8%~4.5%；",
+        f"A 组隔夜，未触板、自由流通换手率 <{lc.A_FREE_TURNOVER_MAX}%，收盘价上浮 1% 限价。"
+        "0 < 量比 < 1.5 时 0 < 成交额 < 2 亿（含不足 1 亿），1.5 ≤ 量比 ≤ 4 时成交额 [1,5) 亿，两档共用名额。",
+        f"B 组观察：A 池外，量比 1.5~5、未刺破前收、未炸板、T+1 低开 0.8%~4.5%。{lc.B_EXCLUSION_RULE}。",
         "B 组触板核验使用 BaoStock，回测另用 Hugging Face 备用行情，名单可能与实盘卡不同。",
         f"每组每日最多 3 只，随机种子 {lc.SEED}；止盈 +{lc.TARGET:.1%}（向上取分），T+2~T+4，跌停/停牌顺延。",
         f"初始资金 {account.capital:,.2f} 元，每笔 {account.ratio:.2%}（前一交易日收盘净资产），100 股一手",
@@ -328,6 +326,8 @@ def render_report(args, account, dates, stats, daily, trades, skipped, yearly, g
         print(f"已生成图表 {len(chart_paths)} 张：{out.resolve() / 'figures'}")
     config = {**vars(args), "target": lc.TARGET, "seed": lc.SEED,
               "a_turnover_rate_f_max_exclusive": lc.A_FREE_TURNOVER_MAX,
+              "b_exclude_when_both": {"volume_ratio_gt": lc.B_RATIO_THRESHOLD,
+                                      "turnover_rate_f_gte": lc.B_FREE_TURNOVER_MAX},
               "b_gap_range": [lc.B_GAP_LOW, lc.B_GAP_HIGH]}
     table = ["| 年份 | 买入笔数 | 期末资产（元） | 年度收益率 | 年内最大回撤 |",
              "|---|---:|---:|---:|---:|"]
@@ -398,4 +398,5 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
+    os.chdir(Path(__file__).resolve().parents[4])
     main()

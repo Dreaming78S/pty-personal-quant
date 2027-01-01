@@ -2,7 +2,7 @@
 import pandas as pd
 import pytest
 
-from quant.research.shakeout_compound import Account, simulate, yearly_summary
+from quant.research.shakeout.account import Account, simulate, yearly_summary
 
 
 DAYS = ["20251230", "20251231", "20260105", "20260106"]

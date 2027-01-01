@@ -19,7 +19,7 @@
 | 1 | `ma_volume` | 短均线上穿长均线 + 放量 | 21 | 成交额 | `ma_short=5`, `ma_long=20`, `vol_ma=20`, `vol_ratio=1.5` |
 | 2 | `turtle_trade` | 20 日新高 + 成交额过亿 + 阳线真涨 | 21 | 流通市值 | `high_days=20`, `min_amount=1e8` |
 | 3 | `high_tight_flag` | 强动量后高位窄幅缩量整理 | 40 | 成交额 | `momentum_days=40`, `momentum_ratio=1.6`, `tight_days=10`, `tight_ratio=1.15`, `support_ratio=0.8`, `vol_base_days=20`, `vol_shrink=0.6` |
-| 4 | `limit_up_shakeout` | 昨日涨停、今日放量收阴但收盘守住昨收 | 3 | 成交额 | `vol_ratio=2.0`（YAML 1.5）；涨停用 `stk_limit.up_limit` 精确价 |
+| 4 | `limit_up_shakeout` | 昨日涨停、今日收阴但收盘守住昨收 | 3 | 成交额 | `vol_ratio=2.0`（YAML 0）；涨停用 `stk_limit.up_limit` 精确价 |
 | 5 | `uptrend_limit_down` | 上升趋势中放量跌停（错杀） | 61 | 成交额 | `ma_short=20`, `ma_long=60`, `limit_pct=0.095`, `vol_ma=20`, `vol_ratio=2.0` |
 | 6 | `rps_breakout` | 120 日 RPS≥90 且接近 120 日高点 | 121 | RPS 值 | `window=120`, `rps_threshold=90`, `high_ratio=0.9`, `high_min_bars=60` |
 | 7 | `rise_shrink_pullback` | 近 M 日涨超 X% 后缩量阴线回调 | 11 | 成交额 | `rise_days=10`, `rise_pct=25.0`, `pullback_days=3`, `min_bearish=2`, `vol_shrink=0.80`, `bearish_mode=close_below_open` |
@@ -28,7 +28,7 @@
 | 10 | `limit_up_pullback` | 涨停后回调企稳，今日放量上涨的回马枪 | 21 | 量比 | `limit_up_lookback_days=15`, `limit_up_day_volume_ratio_threshold=1.5`, `pullback_range_max=0.30`, `volume_shrinkage_ratio_threshold=0.5`, `support_ratio_threshold=0.85`, `resistance_ratio_threshold=1.15`, `selection_day_rise_threshold=0.02`, `selection_day_volume_ratio_threshold=1.5`, `enable_over_ma5=false` |
 | 11 | `limit_up_cluster` | 近 N 日涨停密集（≥N 连板或家数达标）+ 昨日涨停 + 今日放量不封板 | 6 | 成交额 | `window=5`, `streak_min_days=2`, `min_limit_up_days=3`, `vol_ratio=2.0` |
 
-> 注：yaml 覆盖了代码默认值的策略：`ma_volume`（`vol_ma=10`、`vol_ratio=1.8`）、`limit_up_shakeout`（`vol_ratio=1.5`）、`rise_shrink_pullback`（`rise_pct=20.0`、`vol_shrink=0.85`）、`limit_up_tight_breakout`（`max_gap_days=20`、`daily_pct=0.70`、`shrink_avg_ratio=0.80`、`breakout_base_vol_ratio=1.0`，且 `range_pct`/`cumulative_pct`/`shrink_max_ratio`/`breakout_avg_vol_ratio` 设为 `unlimited`）、`resistance_breakout`（`min_change_pct=3.0`、`volume_ratio=1.2`）；其余策略 yaml 与默认值一致。
+> 注：yaml 覆盖了代码默认值的策略：`ma_volume`（`vol_ma=10`、`vol_ratio=1.8`）、`limit_up_shakeout`（`vol_ratio=0`）、`rise_shrink_pullback`（`rise_pct=20.0`、`vol_shrink=0.85`）、`limit_up_tight_breakout`（`max_gap_days=20`、`daily_pct=0.70`、`shrink_avg_ratio=0.80`、`breakout_base_vol_ratio=1.0`，且 `range_pct`/`cumulative_pct`/`shrink_max_ratio`/`breakout_avg_vol_ratio` 设为 `unlimited`）、`resistance_breakout`（`min_change_pct=3.0`、`volume_ratio=1.2`）；其余策略 yaml 与默认值一致。
 
 ---
 
@@ -129,20 +129,20 @@
 
 ## 4. LimitUpShakeout — 涨停洗盘回踩
 
-**定位**：昨日涨停后今日放量收阴但收盘不破昨收，捕捉主力洗盘后的回踩确认形态。
+**定位**：昨日涨停后今日收阴但收盘不破昨收，捕捉主力洗盘后的回踩确认形态。
 
 ### 参数
 
 | 参数 | 类型 | 默认 | 含义 | 说明 |
 |---|---|---|---|---|
-| `vol_ratio` | float | 2.0 | 放量倍数 | 今日量 > `vol_ratio × 昨日量`（与**前一交易日单日量**比较，非均量）；当前 YAML 为 1.5 |
+| `vol_ratio` | float | 2.0 | 放量倍数 | 今日量 > `vol_ratio × 昨日量`（与**前一交易日单日量**比较，非均量）；当前 YAML 为 0，保留低量比样本 |
 
 ### 选股条件（T 为信号日，取最近 3 根 K 线）
 
 1. **昨日涨停**：`raw_close(T-1) >= stk_limit.up_limit(T-1) - 1e-9`（**交易所精确涨停价**，不复权真实价；`up_limit` 缺失时不命中）。不再使用 9.5% 涨幅阈值，因此 10%/20%/30% 涨停板都按各自交易所价格判定。
 
 2. **今日收阴**：`close(T) < open(T)`（后复权价）。
-3. **今日放量**：`vol(T) > vol_ratio × vol(T-1)`。
+3. **今日成交量**：`vol(T) > vol_ratio × vol(T-1)`，当前配置要求今日成交量为正。实盘二次筛选时，0 < 量比 < 1.5 仅可进入 A 组，成交额须低于 2 亿，不设 1 亿下限。
 4. **收盘不破昨收**：`close(T) >= close(T-1)`（今日收盘不低于昨日收盘，后复权价；盘中最低价可以跌破昨收）。
 
 ### 说明

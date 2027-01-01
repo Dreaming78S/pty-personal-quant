@@ -19,11 +19,14 @@
 7. 信号日最低价相对前一交易日收盘（后复权 low(T) vs close(T-1)）：
    DEFAULT_LOW_BREAK_MODE 控制，no_break=只选未刺破（默认），
    break=只选刺破，any=不要求；可用 --low-break-mode 调整。
-8. 信号日炸板要求日线触板且收盘未封，至少一根有成交的固定五分钟线
-   开高低收全为涨停价。no_break=只选未炸板、break=只选炸板、
-   no_touch=只选未触板、any=不要求。可用 --board-break-mode 调整。
-   优先使用 BaoStock，无法判定时用 Hugging Face 一分钟线合成固定五分钟线。
-   --board-cache-only 只读两种本地缓存。
+8. 信号日炸板/触板条件可多选，三个具体条件两两不相交：
+   break=炸板（存在有成交且开高低收全为涨停价的 5 分钟线），
+   touch=触板但不是炸板（最高价等于涨停价，但没有任何完整 5 分钟一字线），
+   no_touch=不触板（最高价低于涨停价），
+   any=不限。可用 --board-break-mode 或多个值调整。
+   默认按一分钟步长滚动检查五分钟。BaoStock 固定线无法排除跨窗封板时，
+   用 Hugging Face 一分钟线复核。--board-window fixed 可复现固定线口径。
+   --board-cache-only 只读两种本地缓存，--fetch-board 允许联网补取。
 9. 自定义剔除信号日：DEFAULT_EXCLUDE_SIGNAL_DAYS，在二次筛选之后执行，支持
    - {"some_date": {"20241008"}}：剔除指定交易日；
    - {"daily_single_max_limit": 5}：当日入选信号数 > 5 时，随机保留 5 条买入；
@@ -38,7 +41,7 @@
   （按基准价成交），日内未触及则买入失败、该样本不交易；
 - 实际买入价 = 基准价 × (1 + 滑点)。
 
-卖出规则（动态止盈，阈值来自 quant.research.exit_tiers.DEFAULT_EXIT_TIERS，
+卖出规则（动态止盈，阈值来自 quant.research.shakeout.exits.DEFAULT_EXIT_TIERS，
 可用 --exit-tiers / --open-exit 覆盖）：
 - 分档涨幅 = close(T+1) / 买入基准价 - 1（delta=0 时即原日内涨幅 close/open-1）；
 - 持有窗口为 T+2 .. T+N（N 默认 2，可用 --sell-n 调整）：
@@ -52,20 +55,21 @@
 印花税（卖出 0.05%）、过户费（双边 0.001%）和滑点（默认 0）。
 
 用法：
-    uv run python tmp_scripts/limitup_shakeout_returns.py
-    uv run python tmp_scripts/limitup_shakeout_returns.py --report
-    uv run python tmp_scripts/limitup_shakeout_returns.py --start 2024-01-01 --end latest --report
-    uv run python tmp_scripts/limitup_shakeout_returns.py --gap 0.05 0.11 --close-chg 0.02 0.11 --n-days-rise 5 -0.1 0.2 --entry-gap -0.11 0 --open-exit 0.02
-    uv run python tmp_scripts/limitup_shakeout_returns.py --exit-tiers "[[null,-0.05,-0.02],[-0.05,0,0.01],[0,0.05,0.02],[0.05,0.07,0.03],[0.07,null,0.04]]"
-    uv run python tmp_scripts/limitup_shakeout_returns.py --delta 1.5 --report   # 开盘下方 1.5% 限价买入
-    uv run python tmp_scripts/limitup_shakeout_returns.py --sell-n 3 --report  # 最多持有到 T+3
-    uv run python tmp_scripts/limitup_shakeout_returns.py --volume-ratio-range 1.5 --report
-    uv run python tmp_scripts/limitup_shakeout_returns.py --volume-ratio-range 1.5 5 --report
-    uv run python tmp_scripts/limitup_shakeout_returns.py --amount-range 1 5 --turnover-range 0 23 --report
-    uv run python tmp_scripts/limitup_shakeout_returns.py --low-break-mode break --report
-    uv run python tmp_scripts/limitup_shakeout_returns.py --low-break-mode any --report
-    uv run python tmp_scripts/limitup_shakeout_returns.py --board-break-mode break --report
-    uv run python tmp_scripts/limitup_shakeout_returns.py --board-break-mode no_break --report
+    uv run python -m quant.research.shakeout returns
+    uv run python -m quant.research.shakeout returns --report
+    uv run python src/quant/research/shakeout/returns.py --report  # 直接运行本文件
+    uv run python -m quant.research.shakeout returns --start 2024-01-01 --end latest --report
+    uv run python -m quant.research.shakeout returns --gap 0.05 0.11 --close-chg 0.02 0.11 --n-days-rise 5 -0.1 0.2 --entry-gap -0.11 0 --open-exit 0.02
+    uv run python -m quant.research.shakeout returns --exit-tiers "[[null,-0.05,-0.02],[-0.05,0,0.01],[0,0.05,0.02],[0.05,0.07,0.03],[0.07,null,0.04]]"
+    uv run python -m quant.research.shakeout returns --delta 1.5 --report   # 开盘下方 1.5% 限价买入
+    uv run python -m quant.research.shakeout returns --sell-n 3 --report  # 最多持有到 T+3
+    uv run python -m quant.research.shakeout returns --volume-ratio-range 1.5 --report
+    uv run python -m quant.research.shakeout returns --volume-ratio-range 1.5 5 --report
+    uv run python -m quant.research.shakeout returns --amount-range 1 5 --turnover-range 0 23 --report
+    uv run python -m quant.research.shakeout returns --low-break-mode break --report
+    uv run python -m quant.research.shakeout returns --low-break-mode any --report
+    uv run python -m quant.research.shakeout returns --board-break-mode break --report
+    uv run python -m quant.research.shakeout returns --board-break-mode break touch --report
 
 样本来自 hit_limit_up_shakeout（策略名 limit_up_shakeout）。若策略逻辑或参数有调整，先执行：
     uv run quant hits update -s limit_up_shakeout --from-date 2018-01-01
@@ -82,21 +86,22 @@ import json
 import os
 import sys
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
+from time import perf_counter
 
 import numpy as np
 import pandas as pd
 
-ROOT = Path(__file__).resolve().parent.parent
-TMP_DIR = Path(__file__).resolve().parent
-sys.path.insert(0, str(ROOT / "src"))
-sys.path.insert(0, str(TMP_DIR))
-os.chdir(ROOT)
+from quant.data import db
 
-from quant.data import db  # noqa: E402
-from quant.research.shakeout_board import board_break_flags  # noqa: E402
-from quant.research.exit_tiers import (  # noqa: E402
+from quant.research.shakeout.board import board_break_flags
+from quant.research.shakeout.cash_charts import (
+    CAPTIONS as CHART_CAPTIONS,
+    write_cash_charts,
+)
+from quant.research.shakeout.exits import (
     DEFAULT_EXIT_TIERS,
     apply_exit_tier_codes,
     apply_exit_thresholds,
@@ -126,9 +131,9 @@ DEFAULT_VOLUME_RATIO_RANGE: tuple[float | None, float | None] = (1.5, 5)
 
 # 命中日两个区间均含下限、不含上限。None 或 0 表示对应一侧不限。
 # 成交额（亿元）示例 (1, 5) 表示 1 亿 ≤ 成交额 < 5 亿。
-DEFAULT_AMOUNT_RANGE: tuple[float | None, float | None] = (None, 5)
-# 自由流通换手率（daily_basic.turnover_rate_f，百分数），上限不含 23%。
-DEFAULT_TURNOVER_RANGE: tuple[float | None, float | None] = (None, 23)
+DEFAULT_AMOUNT_RANGE: tuple[float | None, float | None] = (None, None)
+# 自由流通换手率（daily_basic.turnover_rate_f，百分数）
+DEFAULT_TURNOVER_RANGE: tuple[float | None, float | None] = (None, None)
 
 # 自定义剔除信号日（在二次筛选之后执行）：
 # - "some_date": 要剔除的交易日集合，支持 "YYYYMMDD" / "YYYY-MM-DD"；
@@ -141,37 +146,45 @@ DEFAULT_TURNOVER_RANGE: tuple[float | None, float | None] = (None, 23)
 #   {"some_date": {"20241008"}, "daily_single_max_limit": 5, "random_seed": 42}
 DEFAULT_EXCLUDE_SIGNAL_DAYS: dict = {
     "some_date": set(),
-    "daily_single_max_limit": 999,
-    "random_seed": 1997,
+    "daily_single_max_limit": 3,
+    "random_seed": 1,
 }
 
 # T+1 买入低开区间，可表示多个闭区间的并集：
 #   ((-0.06, -0.01),)                       → 仅 [-6%, -1%]
 #   ((-0.06, -0.01), (-0.09, -0.08))        → [-6%, -1%] ∪ [-9%, -8%]
 # CLI 也可直接写：--entry-gap -0.06 -0.01 -0.09 -0.08
-DEFAULT_ENTRY_GAP: tuple[tuple[float, float], ...] = ((-0.11, 0.01),)
+DEFAULT_ENTRY_GAP: tuple[tuple[float, float], ...] = ((-0.045, -0.008),)
 
 # T+1 限价买入下探深度 delta（百分点）：0 = 开盘价买入
 DEFAULT_DELTA = 0
 
 # 信号日最低价（后复权）相对前一交易日收盘价的条件：
-# - "no_break": 只选未刺破（low(T) >= close(T-1)），等价于旧 require_low_support=True
-# - "break":    只选刺破（low(T) < close(T-1)）
+# - "no_break": 只选未刺破（low(T) >= close(T-1)）
 # - "any":      不要求
-DEFAULT_LOW_BREAK_MODE = "any"
+DEFAULT_LOW_BREAK_MODE = "no_break"
 LOW_BREAK_MODES = ("no_break", "break", "any")
 
-# 信号日炸板按有成交的完整五分钟线判断。无法判定不入选 break / no_break。
-# 只排除日线触板用 no_touch，不限用 any。
-DEFAULT_BOARD_BREAK_MODE = "no_touch"
-BOARD_BREAK_MODES = ("break", "no_break", "no_touch", "any")
+# 信号日炸板按有成交的完整五分钟线判断。无法判定不入选 break / touch。
+# 三个具体条件 break / touch / no_touch 两两不相交，any 表示不限。
+# rolling 按一分钟步长检查，不跨午休。fixed 仅看固定五分钟线。
+DEFAULT_BOARD_WINDOW = "rolling"
+# break=炸板（存在有成交且开高低收全为涨停价的 5 分钟线），
+# touch=触板但不是炸板（已核验不存在符合所选口径的完整五分钟封板窗口），
+# no_touch=不触板（最高价低于涨停价），
+DEFAULT_BOARD_BREAK_MODE: tuple[str, ...] = ("touch", "no_touch")
+# 反复调参时可改 True，只用已有分钟行情。未核验样本不会入选 break / touch。
+DEFAULT_BOARD_CACHE_ONLY = False
+BOARD_BREAK_MODES = ("break", "touch", "no_touch", "any")
 
 # 最长持有到 T+N（交易日）：T+1 买入，T+2 起盘中触及止盈目标即卖出，
-# 一直未触发则 T+N 收盘卖出。N=2 等价于原来的 T+2 固定卖出。
+# 一直未触发则 T+N 收盘卖出。
 DEFAULT_SELL_N = 4
 
 
-DEFAULT_GENERATE_REPORT = True
+DEFAULT_GENERATE_REPORT = False
+# 大亏口径：单笔净收益率 <= -DEFAULT_BIG_LOSS_PCT% 计为大亏（默认 8%，可自行修改）。
+DEFAULT_BIG_LOSS_PCT = 8.0
 
 
 # 现金口径
@@ -190,6 +203,7 @@ DEFAULT_SLIPPAGE = 0.0
 PRICE_CHUNK = 500
 # 按 (ts_code, trade_date) 精确取行情时每批的键数；主键 row constructor IN 查询
 PRICE_KEY_CHUNK = 5000
+PRICE_QUERY_WORKERS = 3  # 独立只读连接，设为 1 可顺序查询
 GAP_EPS = 1e-9
 LIMIT_EPS = 1e-6
 
@@ -244,6 +258,8 @@ CONTEXT_CN = {
     "t_high_raw": "信号日最高价(不复权)",
     "t_up_limit": "信号日涨停价",
     "t_full_bars": "信号日完整封板5分钟线数",
+    "t_board_window": "信号日炸板判定口径",
+    "t_rolling_window": "滚动复核首个封板时段",
     "t_board_status": "信号日炸板核验",
     "t_board_break": "信号日是否炸板",
     # T+1 开盘（买入时可知）；与 --entry-gap / DEFAULT_ENTRY_GAP 同口径
@@ -299,6 +315,8 @@ CASH_TRADES_COLUMN_ORDER = [
     "t_board_break",
     "t_board_touch",
     "t_full_bars",
+    "t_board_window",
+    "t_rolling_window",
     "t_board_status",
     "t_high_raw",
     "t_up_limit",
@@ -569,37 +587,97 @@ def low_break_mask(samples: pd.DataFrame, mode: str) -> pd.Series:
     return pd.Series(True, index=samples.index)
 
 
-def normalize_board_break_mode(value) -> str:
-    """规整信号日炸板及触板条件。"""
-    mode = str(value).strip().lower()
-    if mode not in BOARD_BREAK_MODES:
-        raise ValueError(
-            f"信号日炸板条件必须是 {'/'.join(BOARD_BREAK_MODES)} 之一，收到 {value!r}"
-        )
-    return mode
+def normalize_board_break_modes(value) -> tuple[str, ...]:
+    """规整信号日炸板/触板条件，支持单个值、逗号分隔或多个值。
+
+    - break：炸板（存在有成交且开高低收全为涨停价的 5 分钟线）
+    - touch：触板但不是炸板（最高价等于涨停价，但没有任何完整 5 分钟一字线）
+    - no_touch：不触板（最高价低于涨停价）
+    - any：不限，不能与其他条件同时选择
+
+    三个具体条件两两不相交；无法核验五分钟线的触板样本不归入
+    break/touch，仅在 any 下保留。
+    """
+    if isinstance(value, str):
+        raw = [value]
+    else:
+        try:
+            raw = list(value)
+        except TypeError as exc:
+            raise ValueError(f"信号日炸板条件格式无效：{value!r}") from exc
+    modes: list[str] = []
+    for item in raw:
+        for part in str(item).split(","):
+            mode = part.strip().lower()
+            if not mode:
+                continue
+            if mode not in BOARD_BREAK_MODES:
+                raise ValueError(
+                    f"信号日炸板条件必须是 {'/'.join(BOARD_BREAK_MODES)} 之一，"
+                    f"收到 {value!r}"
+                )
+            if mode not in modes:
+                modes.append(mode)
+    if not modes:
+        raise ValueError("信号日炸板条件不能为空")
+    if "any" in modes and len(modes) > 1:
+        raise ValueError("any 表示不限，不能与其他信号日炸板条件同时选择")
+    return tuple(modes)
+
+
+# 兼容旧调用名；返回值现在始终为元组。
+def normalize_board_break_mode(value) -> tuple[str, ...]:
+    return normalize_board_break_modes(value)
+
+
+def board_break_category(samples: pd.DataFrame) -> pd.Series:
+    """逐样本判断炸板/触板类别；无法核验的触板样本返回 NA。"""
+    index = samples.index
+    touch = samples.get("t_board_touch", pd.Series(pd.NA, index=index, dtype="boolean"))
+    touch = touch.astype("boolean")
+    bars = pd.to_numeric(
+        samples.get("t_full_bars", pd.Series(pd.NA, index=index)), errors="coerce"
+    )
+    # 固定线数为零也可能跨窗炸板，或因缺一分钟行情而无法判定。
+    has_bar = samples.get("passed_board_break", bars.gt(0)).fillna(False).astype(bool)
+    verified = bars.eq(0).fillna(False)
+    if "passed_board_intact" in samples:
+        verified &= samples["passed_board_intact"].fillna(False).astype(bool)
+    touch_true = touch.eq(True).fillna(False).astype(bool)
+    touch_false = touch.eq(False).fillna(False).astype(bool)
+
+    category = pd.Series(pd.NA, index=index, dtype="object")
+    category[touch_false] = "no_touch"
+    category[touch_true & has_bar] = "break"
+    category[touch_true & ~has_bar & verified] = "touch"
+    return category
+
+
+def fmt_board_window(window: str) -> str:
+    return "滚动五分钟（步长一分钟，不跨午休）" if window == "rolling" else "固定五分钟"
 
 
 def fmt_board_break_mode(value) -> str:
     """格式化信号日炸板条件，用于报告与终端输出。"""
-    mode = normalize_board_break_mode(value)
-    return {
-        "break": "只选炸板（有成交的完整5分钟线开高低收全为涨停价，日线收盘未封）",
-        "no_break": "只选未炸板（允许触板但无完整5分钟封板线，排除未知）",
-        "no_touch": "只选未触板（日线最高价低于涨停价）",
-        "any": "不要求",
-    }[mode]
+    modes = normalize_board_break_modes(value)
+    if modes == ("any",):
+        return "不限"
+    labels = {
+        "break": "炸板（存在五分钟一字K线）",
+        "touch": "触板但不是炸板",
+        "no_touch": "不触板",
+    }
+    return " + ".join(labels[mode] for mode in modes)
 
 
-def board_break_mask(samples: pd.DataFrame, mode: str) -> pd.Series:
+def board_break_mask(
+    samples: pd.DataFrame, mode: str | tuple[str, ...] | list[str]
+) -> pd.Series:
     """按信号日炸板条件生成布尔 mask；无法判定视为不满足。"""
-    mode = normalize_board_break_mode(mode)
-    if mode == "break":
-        return samples["passed_board_break"].fillna(False).astype(bool)
-    if mode == "no_break":
-        return samples["passed_board_intact"].fillna(False).astype(bool)
-    if mode == "no_touch":
-        return samples["t_board_touch"].eq(False).fillna(False).astype(bool)
-    return pd.Series(True, index=samples.index)
+    modes = normalize_board_break_modes(mode)
+    if "any" in modes:
+        return pd.Series(True, index=samples.index)
+    return board_break_category(samples).isin(modes)
 
 
 def normalize_signal_date(value) -> str:
@@ -927,19 +1005,35 @@ def parse_args(
     )
     parser.add_argument(
         "--board-break-mode",
-        choices=BOARD_BREAK_MODES,
+        nargs="+",
         default=DEFAULT_BOARD_BREAK_MODE,
+        metavar="MODE",
         help=(
-            "break=有成交的完整5分钟线开高低收均为涨停价且日线收盘未封，"
-            "no_break=未炸板（含短暂触板），no_touch=未触板，any=不限。"
-            f"默认 {DEFAULT_BOARD_BREAK_MODE}"
+            "可多选：break=炸板（存在有成交且开高低收全为涨停价的5分钟线），"
+            "touch=触板但不是炸板（最高价等于涨停价但无完整5分钟一字线），"
+            "no_touch=不触板（最高价低于涨停价），any=不限。"
+            "也支持逗号分隔；any 不能与其他条件混用。"
         ),
     )
     parser.add_argument(
+        "--board-window",
+        choices=("rolling", "fixed"),
+        default=DEFAULT_BOARD_WINDOW,
+        help="炸板窗口：rolling 按一分钟步长滚动五分钟，fixed 仅检查固定五分钟线。",
+    )
+    board_source = parser.add_mutually_exclusive_group()
+    board_source.add_argument(
         "--board-cache-only",
         action="store_true",
-        help="只读 BaoStock 五分钟和 Hugging Face 一分钟缓存，不联网补取。未知不入选 break 或 no_break。",
+        help="只读 BaoStock 五分钟和 Hugging Face 一分钟缓存，不联网补取。未知触板不入选 break/touch。",
     )
+    board_source.add_argument(
+        "--fetch-board",
+        action="store_false",
+        dest="board_cache_only",
+        help="允许联网补取缺失的五分钟及一分钟行情，成功后缓存。",
+    )
+    parser.set_defaults(board_cache_only=DEFAULT_BOARD_CACHE_ONLY)
     parser.add_argument(
         "--exit-tiers",
         default=None,
@@ -956,7 +1050,7 @@ def parse_args(
         help="固定止盈阈值（退化为单段分档），与 --exit-tiers 互斥；缺省用动态分档",
     )
     if compound:
-        from quant.research.shakeout_compound import DEFAULT_CAPITAL, DEFAULT_RATIO
+        from quant.research.shakeout.account import DEFAULT_CAPITAL, DEFAULT_RATIO
 
         parser.add_argument(
             "--capital",
@@ -1002,6 +1096,16 @@ def parse_args(
         type=int,
         default=DEFAULT_MAX_DELAY_DAYS,
         help=f"尾盘跌停后最多顺延的交易日数，默认 {DEFAULT_MAX_DELAY_DAYS}",
+    )
+    parser.add_argument(
+        "--big-loss-pct",
+        type=float,
+        default=DEFAULT_BIG_LOSS_PCT,
+        metavar="PCT",
+        help=(
+            "大亏阈值（百分数）：单笔净收益率 <= -PCT%% 计为大亏，"
+            f"默认 {DEFAULT_BIG_LOSS_PCT:g}（可按需修改脚本顶部 DEFAULT_BIG_LOSS_PCT）"
+        ),
     )
     parser.add_argument(
         "--commission",
@@ -1060,13 +1164,17 @@ def parse_args(
     try:
         args.volume_ratio_range = normalize_volume_ratio_range(raw_volume_ratio_range)
         args.amount_range = _normalize_bounds(args.amount_range, "命中日成交额")
-        args.turnover_range = _normalize_bounds(args.turnover_range, "命中日自由流通换手率")
+        args.turnover_range = _normalize_bounds(
+            args.turnover_range, "命中日自由流通换手率"
+        )
     except ValueError as exc:
         parser.error(str(exc))
     try:
         args.entry_gap = normalize_entry_gap_ranges(
             args.entry_gap if args.entry_gap is not None else DEFAULT_ENTRY_GAP
         )
+        args.board_break_mode = normalize_board_break_modes(args.board_break_mode)
+        args.big_loss_pct = normalize_big_loss_pct(args.big_loss_pct)
     except ValueError as exc:
         parser.error(str(exc))
     return args
@@ -1341,31 +1449,46 @@ def load_prices_by_keys(keys, chunk_size: int = PRICE_KEY_CHUNK) -> pd.DataFrame
     )
     if not unique:
         return pd.DataFrame()
-    frames = []
-    for i in range(0, len(unique), chunk_size):
-        chunk = unique[i : i + chunk_size]
+    chunks = [unique[i : i + chunk_size] for i in range(0, len(unique), chunk_size)]
+    workers = min(PRICE_QUERY_WORKERS, len(chunks))
+    started = perf_counter()
+    print(
+        f"行情键 {len(unique):,} 个，分 {len(chunks)} 批读取（最多 {workers} 批并行）...",
+        flush=True,
+    )
+
+    def fetch(chunk):
         placeholders = ",".join(["(%s, %s)"] * len(chunk))
         params = [value for pair in chunk for value in pair]
-        frames.append(
-            db.read_df(
-                f"""
-                SELECT d.ts_code, d.trade_date, d.open, d.high, d.low, d.close,
-                       d.pre_close, d.vol, d.amount, a.adj_factor, l.down_limit,
-                       l.up_limit, b.circ_mv, b.turnover_rate, b.turnover_rate_f
-                FROM daily d
-                LEFT JOIN adj_factor a
-                  ON a.ts_code = d.ts_code AND a.trade_date = d.trade_date
-                LEFT JOIN stk_limit l
-                  ON l.ts_code = d.ts_code AND l.trade_date = d.trade_date
-                LEFT JOIN daily_basic b
-                  ON b.ts_code = d.ts_code AND b.trade_date = d.trade_date
-                WHERE (d.ts_code, d.trade_date) IN ({placeholders})
-                """,
-                params,
-            )
+        return db.read_df(
+            f"""
+            SELECT d.ts_code, d.trade_date, d.open, d.high, d.low, d.close,
+                   d.pre_close, d.vol, d.amount, a.adj_factor, l.down_limit,
+                   l.up_limit, b.circ_mv, b.turnover_rate, b.turnover_rate_f
+            FROM daily d
+            LEFT JOIN adj_factor a
+              ON a.ts_code = d.ts_code AND a.trade_date = d.trade_date
+            LEFT JOIN stk_limit l
+              ON l.ts_code = d.ts_code AND l.trade_date = d.trade_date
+            LEFT JOIN daily_basic b
+              ON b.ts_code = d.ts_code AND b.trade_date = d.trade_date
+            WHERE (d.ts_code, d.trade_date) IN ({placeholders})
+            """,
+            params,
         )
-    prices = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
-    return _finalize_prices(prices)
+
+    # db.read_df 每次独立建连。按输入批次顺序合并，避免完成先后改变样本顺序。
+    if workers <= 1:
+        frames = list(map(fetch, chunks))
+    else:
+        frames = []
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for frame in pool.map(fetch, chunks):
+                frames.append(frame)
+                print(f"  已读取行情 {len(frames)}/{len(chunks)} 批", flush=True)
+    prices = _finalize_prices(pd.concat(frames, ignore_index=True))
+    print(f"行情读取耗时 {perf_counter() - started:.1f} 秒", flush=True)
+    return prices
 
 
 def _finalize_prices(prices: pd.DataFrame) -> pd.DataFrame:
@@ -1459,7 +1582,7 @@ def build_samples(
     entry_gap_ranges: tuple[tuple[float, float], ...] | tuple[float, float],
     delta_pct: float = 0.0,
     low_break_mode: str = "any",
-    board_break_mode: str = "any",
+    board_break_mode: str | tuple[str, ...] = "any",
     compute_reasons: bool = True,
     sell_n: int = DEFAULT_SELL_N,
     volume_ratio_range: tuple[float | None, float | None] | None = None,
@@ -1467,6 +1590,7 @@ def build_samples(
     turnover_range: tuple[float | None, float | None] | None = None,
     board_cache_only: bool = False,
     board_report: bool = False,
+    board_window: str = DEFAULT_BOARD_WINDOW,
 ) -> pd.DataFrame:
     """构建筛选样本框架（理论口径与现金口径共用）。
 
@@ -1484,8 +1608,8 @@ def build_samples(
     low_break_mode 为信号日最低价（后复权）相对前一日收盘的条件：
     "no_break" 只选未刺破、"break" 只选刺破、"any" 不要求。
 
-    board_break_mode 控制是否按固定五分钟线判定炸板，no_touch 沿用日线未触板。
-    any 不筛选，仅在导出逐笔报告时补取分钟线。
+    board_break_mode 可为单个条件或元组，按 board_window 指定的五分钟窗口区分
+    炸板、触板但未炸板、不触板；any 不筛选，仅在导出逐笔报告时补取分钟线。
 
     sell_n 为最长持有到 T+N（默认 2）：T+2 起逐日检查，开盘高于目标价按开盘价
     卖出、盘中最高价触及目标价按目标价卖出；一直未触发则 T+N 收盘卖出。
@@ -1499,7 +1623,7 @@ def build_samples(
     entry_gap_ranges = normalize_entry_gap_ranges(entry_gap_ranges)
     rise_cfg = normalize_n_days_rise(n_days_rise)
     low_break_mode = normalize_low_break_mode(low_break_mode)
-    board_break_mode = normalize_board_break_mode(board_break_mode)
+    board_break_modes = normalize_board_break_modes(board_break_mode)
     amount_range = _normalize_bounds(amount_range, "命中日成交额")
     turnover_range = _normalize_bounds(turnover_range, "命中日自由流通换手率")
     # 兼容旧版行情帧，自由流通换手率缺失时不以普通换手率代替。
@@ -1891,7 +2015,8 @@ def build_samples(
     )
     samples["passed_amount"] = signal_in_range(samples["t_amount_yi"], amount_range)
     samples["passed_turnover"] = signal_in_range(
-        samples["t_turnover_rate_f"].where(samples["t_turnover_rate_f"].ge(0)), turnover_range
+        samples["t_turnover_rate_f"].where(samples["t_turnover_rate_f"].ge(0)),
+        turnover_range,
     )
     # 信号日最低价（后复权）相对前一交易日收盘价（后复权）：
     # passed_low_support = 未刺破，passed_low_break = 刺破。
@@ -1908,31 +2033,31 @@ def build_samples(
     )
     included_mask &= low_break_mask(samples, low_break_mode)
     # 先做其余筛选，避免为所有命中下载分钟线。此时尚未剔除无法平仓样本。
-    check_bars = board_break_mode in ("break", "no_break") or (
-        board_break_mode == "any" and board_report
+    check_bars = bool({"break", "touch"} & set(board_break_modes)) or (
+        "any" in board_break_modes and board_report
     )
     flags = board_break_flags(
         samples,
         eligible=included_mask if check_bars else False,
         cache_only=board_cache_only,
         hf_fallback=True,
+        window=board_window,
     )
     samples = samples.join(flags)
     samples["board_check_required"] = included_mask & check_bars
     if check_bars:
-        rescued = flags.t_board_status.str.startswith("Hugging Face · ")
-        if rescued.any():
-            broken = int(flags.loc[rescued, "passed_board_break"].sum())
-            print(
-                f"Hugging Face 补判 {rescued.sum()} 条（炸板 {broken}，未炸板 {rescued.sum() - broken}）"
-            )
-        unknown = included_mask & ~(
-            flags.passed_board_break | flags.passed_board_intact
-        )
+        for source in ("Hugging Face", "通达信", "通达信分笔合成"):
+            rescued = flags.t_board_status.str.startswith(f"{source} · ")
+            if rescued.any():
+                broken = int(flags.loc[rescued, "passed_board_break"].sum())
+                print(
+                    f"{source} 补判 {rescued.sum()} 条（炸板 {broken}，未炸板 {rescued.sum() - broken}）"
+                )
+        unknown = included_mask & board_break_category(samples).isna()
         if unknown.any():
             counts = flags.loc[unknown, "t_board_status"].value_counts().to_dict()
             print(f"炸板无法判定 {unknown.sum()} 条（仅 any 保留） {counts}")
-    included_mask &= board_break_mask(samples, board_break_mode)
+    included_mask &= board_break_mask(samples, board_break_modes)
     # 账户回测先按开盘可知信息分配名额，不能以未来是否卖出决定入选。
     samples["entry_eligible"] = included_mask
     samples["included"] = (
@@ -1981,7 +2106,7 @@ def build_samples(
     if compute_reasons:
         samples["exclusion_reason"] = samples.apply(
             lambda row: _exclusion_reason(
-                row, rise_cfg, low_break_mode, board_break_mode, volume_ratio_range
+                row, rise_cfg, low_break_mode, board_break_modes, volume_ratio_range
             ),
             axis=1,
         )
@@ -1994,7 +2119,7 @@ def _exclusion_reason(
     row: pd.Series,
     rise_cfg,
     low_break_mode: str = "any",
-    board_break_mode: str = "any",
+    board_break_mode: str | tuple[str, ...] = "any",
     volume_ratio_range: tuple[float | None, float | None] | None = None,
 ) -> str:
     if bool(row["included"]):
@@ -2042,18 +2167,28 @@ def _exclusion_reason(
                 reasons.append("T日最低价低于前一交易日收盘价")
             else:
                 reasons.append("T日最低价未低于前一交易日收盘价")
-    if board_break_mode == "no_touch":
-        if pd.isna(row["t_board_touch"]):
+    board_modes = normalize_board_break_modes(board_break_mode)
+    if "any" not in board_modes:
+        touch = row["t_board_touch"]
+        bars = row["t_full_bars"] if "t_full_bars" in row.index else pd.NA
+        has_bar = row.get("passed_board_break", pd.notna(bars) and float(bars) > 0)
+        if pd.isna(touch):
             reasons.append("缺少T日最高价或涨停价，无法判断是否触板")
-        elif row["t_board_touch"]:
+        elif not bool(touch):
+            if "no_touch" not in board_modes:
+                reasons.append("T日最高价低于涨停价（不触板）")
+        elif "no_touch" in board_modes and not ({"break", "touch"} & set(board_modes)):
             reasons.append("T日最高价触及涨停价")
-    elif board_break_mode != "any":
-        if not row["passed_board_break"] and not row["passed_board_intact"]:
+        elif has_bar:
+            if "break" not in board_modes:
+                reasons.append("T日炸板（存在五分钟一字K线）")
+        elif (
+            pd.notna(bars) and float(bars) == 0 and row.get("passed_board_intact", True)
+        ):
+            if "touch" not in board_modes:
+                reasons.append("T日触板但不是炸板")
+        else:
             reasons.append(f"无法判断是否炸板（{row['t_board_status']}）")
-        elif board_break_mode == "break" and not row["passed_board_break"]:
-            reasons.append("T日未炸板")
-        elif board_break_mode == "no_break" and row["passed_board_break"]:
-            reasons.append("T日有完整5分钟封板线且收盘未封（炸板）")
     if rise_cfg is not None:
         rise_days = rise_cfg[0]
         if pd.isna(row["rise_ref_date"]):
@@ -2840,6 +2975,104 @@ def stats(values: pd.Series) -> dict:
     }
 
 
+PERIOD_STATS_COLUMNS = ["期间", "样本数", "盈亏比", "大亏笔数", "大亏率"]
+
+
+def normalize_big_loss_pct(value) -> float:
+    """规整大亏阈值（百分数，例如 8 表示单笔净收益率 <= -8%）。"""
+    try:
+        pct = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"大亏阈值必须是数字：{value!r}") from exc
+    if not np.isfinite(pct) or not 0 < pct < 100:
+        raise ValueError(f"大亏阈值必须在 (0, 100) 之间，收到 {value!r}")
+    return pct
+
+
+def trade_period_stats(
+    realized: pd.DataFrame,
+    big_loss_pct: float = DEFAULT_BIG_LOSS_PCT,
+) -> dict[str, pd.DataFrame]:
+    """按全部/年/季度/月汇总已卖出交易的盈亏比与大亏率。"""
+    pct = normalize_big_loss_pct(big_loss_pct)
+    threshold = -pct / 100.0
+
+    def summarize(label: str, frame: pd.DataFrame | None) -> dict:
+        if frame is None or frame.empty or "net_return" not in frame.columns:
+            ret = pd.Series(dtype=float)
+        else:
+            ret = pd.to_numeric(frame["net_return"], errors="coerce").dropna()
+        n = len(ret)
+        if n:
+            wins = ret[ret > 0]
+            losses = ret[ret < 0]
+            avg_win = float(wins.mean()) if len(wins) else np.nan
+            avg_loss = float(losses.mean()) if len(losses) else np.nan
+            ratio = (
+                avg_win / abs(avg_loss)
+                if pd.notna(avg_win) and pd.notna(avg_loss) and avg_loss != 0
+                else np.nan
+            )
+            big_count = int((ret <= threshold + 1e-12).sum())
+            big_rate = big_count / n
+        else:
+            ratio = np.nan
+            big_count = 0
+            big_rate = np.nan
+        return {
+            "期间": label,
+            "样本数": n,
+            "盈亏比": ratio,
+            "大亏笔数": big_count,
+            "大亏率": big_rate,
+        }
+
+    def table(pairs: list[tuple[str, pd.DataFrame]]) -> pd.DataFrame:
+        return pd.DataFrame(
+            [summarize(label, frame) for label, frame in pairs],
+            columns=PERIOD_STATS_COLUMNS,
+        )
+
+    result = {"全部": table([("全部", realized)])}
+    if realized is None or realized.empty or "hit_date" not in realized.columns:
+        empty = table([])
+        result.update(
+            {"按年": empty.copy(), "按季度": empty.copy(), "按月": empty.copy()}
+        )
+        return result
+
+    dates = pd.to_datetime(
+        realized["hit_date"].astype(str), format="%Y%m%d", errors="coerce"
+    )
+    work = realized.assign(_dt=dates)
+    work = work[work["_dt"].notna()].copy()
+    work["_year"] = work["_dt"].dt.year.astype(str)
+    work["_quarter"] = (
+        work["_dt"].dt.year.astype(str) + "Q" + work["_dt"].dt.quarter.astype(str)
+    )
+    work["_month"] = work["_dt"].dt.strftime("%Y-%m")
+
+    def grouped(column: str) -> list[tuple[str, pd.DataFrame]]:
+        return [(str(key), group) for key, group in work.groupby(column, sort=True)]
+
+    result["按年"] = table(grouped("_year"))
+    result["按季度"] = table(grouped("_quarter"))
+    result["按月"] = table(grouped("_month"))
+    return result
+
+
+def format_period_stats(frame: pd.DataFrame) -> pd.DataFrame:
+    """把 period stats 的数值格式化为终端/报告展示字符串。"""
+    out = frame.copy()
+    out["盈亏比"] = out["盈亏比"].map(
+        lambda value: "-" if pd.isna(value) else f"{float(value):.2f}"
+    )
+    out["大亏率"] = out["大亏率"].map(
+        lambda value: "-" if pd.isna(value) else fmt_pct(float(value), signed=False)
+    )
+    return out[PERIOD_STATS_COLUMNS]
+
+
 # ==============================================================================
 # 报告
 # ==============================================================================
@@ -2902,6 +3135,8 @@ def build_export_context(included: pd.DataFrame) -> pd.DataFrame:
             "t_board_break": board_break.array,
             "t_board_touch": included.get("t_board_touch", pd.NA),
             "t_full_bars": included.get("t_full_bars", pd.NA),
+            "t_board_window": included.get("t_board_window", pd.NA),
+            "t_rolling_window": included.get("t_rolling_window", pd.NA),
             "t_board_status": included.get("t_board_status", "未核验"),
             "t_high_raw": included.get("t_high_raw", np.nan),
             "t_up_limit": included.get("t_up_limit", np.nan),
@@ -3000,6 +3235,11 @@ def build_cash_report(
     ].copy()
     stats_pnl = stats(realized["net_pnl"])
     stats_ret = stats(realized["net_return"])
+    big_loss_pct = normalize_big_loss_pct(
+        getattr(args, "big_loss_pct", DEFAULT_BIG_LOSS_PCT)
+    )
+    period_stats = trade_period_stats(realized, big_loss_pct)
+    overall_period = period_stats["全部"].iloc[0]
 
     exit_rows = []
     # 错误行的卖出方式为空字符串，不参与“卖出方式分布”
@@ -3092,7 +3332,26 @@ def build_cash_report(
         {"指标": "净收益率均值", "数值": fmt_pct(stats_ret.get("平均"))},
         {"指标": "净收益率中位数", "数值": fmt_pct(stats_ret.get("中位数"))},
         {"指标": "胜率", "数值": fmt_pct(stats_pnl.get("胜率"), signed=False)},
-        {"指标": "盈亏比", "数值": fmt_money(stats_pnl.get("盈亏比"))},
+        {
+            "指标": "盈亏比",
+            "数值": (
+                "-"
+                if pd.isna(overall_period["盈亏比"])
+                else f"{float(overall_period['盈亏比']):.2f}"
+            ),
+        },
+        {
+            "指标": f"大亏笔数（净收益率 <= -{big_loss_pct:g}%）",
+            "数值": str(int(overall_period["大亏笔数"])),
+        },
+        {
+            "指标": "大亏率",
+            "数值": (
+                "-"
+                if pd.isna(overall_period["大亏率"])
+                else fmt_pct(float(overall_period["大亏率"]), signed=False)
+            ),
+        },
         {
             "指标": "已实现收益/预算合计",
             "数值": fmt_pct(
@@ -3142,6 +3401,7 @@ def build_cash_report(
         f"一直未触发则 T+{args.sell_n} 收盘卖出）",
         f"- 信号日最低价条件：{fmt_low_break_mode(args.low_break_mode)}",
         f"- 信号日炸板条件：{fmt_board_break_mode(args.board_break_mode)}",
+        f"- 炸板核验窗口：{fmt_board_window(args.board_window)}",
         f"- 样本数：{len(trades)}",
         f"- 每笔预算：`{args.position:,.0f}` 元",
         f"- 手数模式：`{args.lot_mode}`（100 股/手）",
@@ -3164,6 +3424,7 @@ def build_cash_report(
         f"滑点：`{args.slippage:.2%}`（单边）",
         f"- 尾盘跌停：`T+{args.sell_n} 收盘卖出` 且收盘跌停时，顺延到下一交易日开盘，"
         f"最多 `{args.max_delay_days}` 个交易日。",
+        f"- 大亏口径：单笔净收益率 <= -{big_loss_pct:g}%",
         "",
         "## 汇总",
         "",
@@ -3243,6 +3504,39 @@ def build_cash_report(
                 ["年份", "样本数", "净盈亏合计", "平均净盈亏", "平均净收益率", "胜率"],
             ),
             "",
+            "## 盈亏比与大亏率",
+            "",
+            f"> 大亏口径：单笔净收益率 ≤ -{big_loss_pct:.2f}%；"
+            "盈亏比 = 平均盈利交易净收益率 / 平均亏损交易净收益率绝对值。",
+            "",
+            "### 全部",
+            "",
+            md_table(
+                format_period_stats(period_stats["全部"]).to_dict("records"),
+                PERIOD_STATS_COLUMNS,
+            ),
+            "",
+            "### 按年",
+            "",
+            md_table(
+                format_period_stats(period_stats["按年"]).to_dict("records"),
+                PERIOD_STATS_COLUMNS,
+            ),
+            "",
+            "### 按季度",
+            "",
+            md_table(
+                format_period_stats(period_stats["按季度"]).to_dict("records"),
+                PERIOD_STATS_COLUMNS,
+            ),
+            "",
+            "### 按月",
+            "",
+            md_table(
+                format_period_stats(period_stats["按月"]).to_dict("records"),
+                PERIOD_STATS_COLUMNS,
+            ),
+            "",
             "## 净盈亏最高 10 笔",
             "",
             md_table(
@@ -3307,7 +3601,9 @@ def build_cash_report(
             "- `cash_trades.csv`：逐笔现金盈亏明细",
             "- `cash_summary.csv`：汇总指标",
             "- `cash_yearly_stats.csv`：分年统计",
+            "- `cash_period_stats.csv`：全部/按年/按季度/按月盈亏比与大亏率",
             "- `run_meta.json`：运行参数",
+            "- `figures/`：净收益率分布、累计盈亏、分年表现、卖出方式、月度热力图等可视化图表",
             "",
         ]
     )
@@ -3376,6 +3672,7 @@ def main(
     )
     print(f"  信号日最低价条件：{fmt_low_break_mode(args.low_break_mode)}")
     print(f"  信号日炸板条件：{fmt_board_break_mode(args.board_break_mode)}")
+    print(f"  炸板核验窗口：{fmt_board_window(args.board_window)}")
     if args.delta > 0:
         print(
             f"  买入规则：T+1 限价单，基准价 = (1 + a - {args.delta:g}%) × close(T)"
@@ -3426,6 +3723,7 @@ def main(
         low_break_mode=args.low_break_mode,
         board_break_mode=args.board_break_mode,
         board_cache_only=args.board_cache_only,
+        board_window=args.board_window,
         board_report=args.generate_report,
         sell_n=args.sell_n,
         volume_ratio_range=args.volume_ratio_range,
@@ -3484,6 +3782,8 @@ def main(
     realized = trades[trades["exit_status"] == "已卖出"].copy()
     stats_pnl = stats(realized["net_pnl"])
     stats_ret = stats(realized["net_return"])
+    period_stats = trade_period_stats(realized, args.big_loss_pct)
+    overall_period = period_stats["全部"].iloc[0]
     delayed_n = int((trades["delay_days"] > 0).sum())
     mark_n = int(trades["exit_status"].astype(str).str.startswith("超期未卖出").sum())
     buy_fail_n = int(trades["exit_status"].isin(BUY_FAIL_STATUSES).sum())
@@ -3493,6 +3793,7 @@ def main(
 
     generated_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     run_dir: Path | None = None
+    chart_paths: list[Path] = []
     if args.generate_report:
         run_dir = Path(args.output_dir) / (
             f"{output_prefix}_{datetime.now():%Y%m%d_%H%M%S}"
@@ -3502,7 +3803,15 @@ def main(
         build_cash_trades_export(trades, export_context).to_csv(
             run_dir / "cash_trades.csv", index=False, encoding="utf-8-sig"
         )
-        pd.DataFrame([{"指标": k, "数值": v} for k, v in stats_pnl.items()]).to_csv(
+        summary_csv_rows = [{"指标": k, "数值": v} for k, v in stats_pnl.items()]
+        summary_csv_rows.extend(
+            [
+                {"指标": "大亏阈值(%)", "数值": args.big_loss_pct},
+                {"指标": "大亏笔数", "数值": int(overall_period["大亏笔数"])},
+                {"指标": "大亏率", "数值": overall_period["大亏率"]},
+            ]
+        )
+        pd.DataFrame(summary_csv_rows).to_csv(
             run_dir / "cash_summary.csv", index=False, encoding="utf-8-sig"
         )
 
@@ -3521,6 +3830,13 @@ def main(
             )
         pd.DataFrame(yearly_rows).to_csv(
             run_dir / "cash_yearly_stats.csv", index=False, encoding="utf-8-sig"
+        )
+        period_csv_rows = []
+        for dimension, frame in period_stats.items():
+            for item in frame.to_dict("records"):
+                period_csv_rows.append({"维度": dimension, **item})
+        pd.DataFrame(period_csv_rows).to_csv(
+            run_dir / "cash_period_stats.csv", index=False, encoding="utf-8-sig"
         )
 
         meta = {
@@ -3573,8 +3889,9 @@ def main(
             "entry_gap_union": fmt_entry_gap_ranges(args.entry_gap),
             "delta": args.delta,
             "low_break_mode": args.low_break_mode,
-            "board_break_mode": args.board_break_mode,
+            "board_break_mode": list(args.board_break_mode),
             "board_cache_only": args.board_cache_only,
+            "board_window": args.board_window,
             "board_break_definition": "fixed_5m_v1",
             "board_check_counts": samples.loc[
                 samples["board_check_required"], "t_board_status"
@@ -3594,6 +3911,7 @@ def main(
             "position": args.position,
             "lot_mode": args.lot_mode,
             "max_delay_days": args.max_delay_days,
+            "big_loss_pct": args.big_loss_pct,
             "sell_n": args.sell_n,
             "commission": args.commission,
             "min_commission": args.min_commission,
@@ -3632,6 +3950,17 @@ def main(
             report += "\n".join(
                 f"- {k} {v} 条" for k, v in meta["board_check_counts"].items()
             )
+        chart_paths = write_cash_charts(trades, run_dir)
+        if chart_paths:
+            report += (
+                "\n\n## 图表\n\n"
+                + "\n\n".join(
+                    f"![{CHART_CAPTIONS.get(path.name, path.name)}]"
+                    f"(figures/{path.name})"
+                    for path in chart_paths
+                )
+                + "\n"
+            )
         (run_dir / "report.md").write_text(report, encoding="utf-8")
 
     print("")
@@ -3650,9 +3979,15 @@ def main(
     print(f"平均净收益率：{fmt_pct(stats_ret.get('平均'))}")
     print(f"净收益率中位数：{fmt_pct(stats_ret.get('中位数'))}")
     print(f"胜率：{fmt_pct(stats_pnl.get('胜率'), signed=False)}")
+    print(f"大亏口径：单笔净收益率 <= -{args.big_loss_pct:g}%")
+    for title in ("全部", "按年"):
+        print(f"{title}（盈亏比 / 大亏率）：")
+        print(format_period_stats(period_stats[title]).to_string(index=False))
     if delayed_n:
         print(f"延期卖出样本共 {delayed_n} 条，详见 cash_trades.csv / report.md")
     if run_dir is not None:
+        if chart_paths:
+            print(f"已生成图表 {len(chart_paths)} 张：{run_dir.resolve() / 'figures'}")
         print(f"报告目录：{run_dir.resolve()}")
     else:
         print("报告目录：未生成（加 --report 可生成）")
@@ -3660,4 +3995,5 @@ def main(
 
 
 if __name__ == "__main__":
+    os.chdir(Path(__file__).resolve().parents[4])
     raise SystemExit(main())

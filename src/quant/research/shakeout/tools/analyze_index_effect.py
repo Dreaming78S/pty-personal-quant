@@ -1,7 +1,7 @@
 """分析信号日/买入日上证指数表现对 limit_up_shakeout 逐笔净收益的影响。
 
 用法:
-    uv run python tmp_scripts/analyze_limitup_shakeout_index_effect.py [run_dir]
+    uv run python -m quant.research.shakeout analyze-index-effect [run_dir]
 
 默认 run_dir 为 outputs/limitup_shakeout_returns_20261130_211822。
 输出: 该目录下的 index_effect_analysis.md 与 index_effect_analysis.png。

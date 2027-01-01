@@ -6,7 +6,7 @@ import zlib
 import numpy as np
 import pandas as pd
 
-from quant.research.shakeout_events import OUT, PAST, FUTURE, features
+from .events import OUT, PAST, FUTURE, features
 
 DEST = OUT / "forward_20261225"
 CURRENT = (5, 15, -4.5, -.8, True, False)

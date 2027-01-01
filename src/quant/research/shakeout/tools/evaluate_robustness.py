@@ -9,10 +9,7 @@ from types import SimpleNamespace
 import numpy as np
 import pandas as pd
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / 'tmp_scripts'))
-sys.path.insert(0, str(ROOT / 'src'))
-import limitup_shakeout_returns as cash
+from quant.research.shakeout import returns as cash
 
 
 def make_plan(base, target, horizon):
