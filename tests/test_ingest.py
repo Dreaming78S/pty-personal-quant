@@ -14,7 +14,7 @@ from quant.data.tushare_client import (
 
 INDEX_CODES = [
     "000300.SH", "000001.SH", "399001.SZ", "399006.SZ",
-    "000905.SH", "000852.SH", "000688.SH", "899050.BJ",
+    "000905.SH", "000852.SH", "000688.SH", "899050.BJ", "932000.CSI",
 ]
 
 
@@ -255,10 +255,8 @@ def test_by_date_fetch_passes_fields(monkeypatch):
                                        "fields": DAILY_FIELDS})]
 
 
-def test_benchmark_indexes_cover_eight_broad_indexes():
-    assert ingest.BENCHMARK_INDEXES == (
-        "000300.SH", "000001.SH", "399001.SZ", "399006.SZ",
-        "000905.SH", "000852.SH", "000688.SH", "899050.BJ")
+def test_benchmark_indexes_include_csi_2000():
+    assert ingest.BENCHMARK_INDEXES == tuple(INDEX_CODES)
 
 
 def test_index_daily_fetches_each_code_once_over_range(monkeypatch):
@@ -274,7 +272,7 @@ def test_index_daily_fetches_each_code_once_over_range(monkeypatch):
         for code in INDEX_CODES
     ]
     assert len(state["upserts"]) == 1
-    assert n == 8
+    assert n == len(INDEX_CODES)
     assert state["watermarks"] == [("index_daily", "20240102")]
 
 
@@ -286,8 +284,8 @@ def test_index_daily_watermark_never_regresses_on_bounded_backfill(monkeypatch):
     ingest.update("index_daily", from_date="20240102", to_date="20240110",
                   client=client)
 
-    assert [kw["start_date"] for _, kw in client.calls] == ["20240102"] * 8
-    assert [kw["end_date"] for _, kw in client.calls] == ["20240110"] * 8
+    assert [kw["start_date"] for _, kw in client.calls] == ["20240102"] * len(INDEX_CODES)
+    assert [kw["end_date"] for _, kw in client.calls] == ["20240110"] * len(INDEX_CODES)
     assert state["watermarks"] == [("index_daily", "20240130")]
 
 
@@ -311,9 +309,9 @@ def test_index_daily_skips_pre_inception_code_with_warning(monkeypatch, caplog):
         n = ingest.update("index_daily", from_date="20150101",
                           to_date="20181231", client=client)
 
-    assert n == 6
+    assert n == len(INDEX_CODES) - 2
     assert len(state["upserts"]) == 1
-    assert len(state["upserts"][0]) == 6
+    assert len(state["upserts"][0]) == len(INDEX_CODES) - 2
     assert state["watermarks"] == [("index_daily", "20181231")]
     today = datetime.date.today().strftime("%Y%m%d")
     probes = [kw for _, kw in client.calls if kw["end_date"] == today]
@@ -321,6 +319,23 @@ def test_index_daily_skips_pre_inception_code_with_warning(monkeypatch, caplog):
     assert "000688.SH" in caplog.text
     assert "899050.BJ" in caplog.text
     assert "指数尚未发布" in caplog.text
+
+
+@pytest.mark.parametrize("failure", ["empty", "exception"])
+def test_csi_2000_failure_does_not_block_regular_update(monkeypatch, failure):
+    state = _patch_db(monkeypatch)
+    monkeypatch.setattr(ingest, "get_watermark", lambda table: "20261230")
+    client = FakeClient(empty_index_codes={"932000.CSI"})
+    normal_call = client.call
+
+    def call(api, **kwargs):
+        if failure == "exception" and kwargs["ts_code"] == "932000.CSI":
+            raise RuntimeError("辅助指数暂不可用")
+        return normal_call(api, **kwargs)
+
+    monkeypatch.setattr(client, "call", call)
+    assert ingest.update("index_daily", to_date="20261231", client=client) == 8
+    assert state["watermarks"] == [("index_daily", "20261231")]
 
 
 def test_index_daily_raises_when_code_and_probe_are_empty(monkeypatch):

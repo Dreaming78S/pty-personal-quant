@@ -24,6 +24,7 @@ from quant.data.tushare_client import (
 )
 from quant.utils.dates import calendar_days_between
 
+CSI_2000 = "932000.CSI"  # 实盘卡辅助行情，缺失不阻断其它指数更新
 BENCHMARK_INDEXES = (
     "000300.SH",  # 沪深300（默认回测基准）
     "000001.SH",  # 上证指数
@@ -33,6 +34,7 @@ BENCHMARK_INDEXES = (
     "000852.SH",  # 中证1000
     "000688.SH",  # 科创50
     "899050.BJ",  # 北证50
+    CSI_2000,
 )
 BATCH_DATES = 20
 
@@ -180,10 +182,23 @@ def update(table: str, from_date: str | None = None, to_date: str | None = None,
         frames = []
         newest = ""
         for code in spec.index_codes:
-            df = _prepare(
-                client.call(spec.api, ts_code=code, start_date=start,
-                            end_date=end, fields=spec.fields),
-                table)
+            try:
+                raw = client.call(spec.api, ts_code=code, start_date=start,
+                                  end_date=end, fields=spec.fields)
+            except RuntimeError:
+                if code != CSI_2000:
+                    raise
+                logger.warning("中证2000 %s~%s 读取失败，实盘卡将标示缺失", start, end,
+                               exc_info=True)
+                continue
+            df = _prepare(raw, table)
+            if code == CSI_2000:
+                # 仅用于实盘卡展示，不单独推进其余指数共用的入库水位。
+                if df.empty:
+                    logger.warning("中证2000 %s~%s 暂无数据", start, end)
+                else:
+                    frames.append(df)
+                continue
             if df.empty:
                 # 早期区间可能早于指数发布日：用宽区间探活一次，
                 # 有数据说明只是该窗口无数据，跳过；探测也为空才是真异常

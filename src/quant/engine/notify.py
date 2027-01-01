@@ -433,7 +433,7 @@ def build_limit_up_shakeout_message(date: str | None = None) -> FeishuMessage:
 
 def build_live_message(date: str | None = None) -> FeishuMessage:
     """独立实盘计划卡，不依赖推荐闸门或其他策略的命中。"""
-    from quant.engine import shakeout_live
+    from quant.engine import shakeout_live, shakeout_market
 
     target = loader.resolve_trade_date(date)
     _check_watermark(LIMIT_UP_SHAKEOUT_STRATEGY, target)
@@ -443,6 +443,7 @@ def build_live_message(date: str | None = None) -> FeishuMessage:
         raise ValueError(f"{target} 缺少前一交易日，无法核验量比和前收")
     rows = shakeout_live.load_rows(target, calendar[pos - 1])
     parts, active, incomplete = shakeout_live.sections(target, calendar[pos + 1:pos + 5], rows)
+    parts.insert(1, shakeout_market.market_section(target, calendar[:pos + 1]))
     return FeishuMessage(
         f"【{LIVE_MESSAGE_KEY}】{_display_date(target)}", tuple(parts), active,
         "orange" if incomplete else "indigo", force_template=incomplete, sectioned=True,
