@@ -11,9 +11,12 @@ wheels/
 
 .env
 data_cache/
+/local_data/shakeout_minutes/rolling_422/
 /data/
 outputs/
+research_reports/
 logs/
+/卖出单设置手册.md
 .pytest_cache/
 .coverage
 .superpowers/
